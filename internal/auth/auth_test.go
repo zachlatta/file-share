@@ -405,8 +405,9 @@ func TestMCPAcceptsStaticBearer(t *testing.T) {
 // The authorize page takes the secret token, and uploaded HTML runs on this
 // origin unsandboxed. It gets a strict CSP, but no COOP: MCP connector
 // clients open it in a popup and need window.opener. Chrome applies
-// form-action to the redirect after the form posts, so the registered
-// redirect's origin is allowed too, and nothing else.
+// form-action to the redirect after the form posts, so the origin of the
+// validated redirect_uri the request presents is allowed too (for a loopback
+// client its port can differ from the registered one), and nothing else.
 func TestAuthorizePageCSP(t *testing.T) {
 	_, mux, _ := newTestService(t)
 	for _, c := range []struct{ registered, presented, origin string }{

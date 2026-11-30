@@ -140,8 +140,9 @@ This is the same design as the personal data warehouse:
   origin, so they send `Cross-Origin-Opener-Policy: same-origin` (an uploaded page that opens
   them loses its handle) and a CSP that allows only their one inline style (by hash) and a
   form posted back to this origin: no script, framing or `<base>`. The OAuth authorize page
-  gets the same CSP, with the client's registered redirect origin added to `form-action`
-  (browsers check it on the redirect after the form posts), and no COOP, because MCP
+  gets the same CSP, with the origin of the request's validated `redirect_uri` added to
+  `form-action` (browsers check it on the redirect after the form posts; for a loopback client
+  the port can differ from the registered one), and no COOP, because MCP
   connectors open it in a popup and need `window.opener`.
 
 - **The admin dashboard** (`/admin`) takes `ADMIN_TOKEN`, which is separate from `MCP_SECRET`
