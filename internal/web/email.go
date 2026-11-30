@@ -3,7 +3,9 @@ package web
 import (
 	"cmp"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"html/template"
 	"net/http"
 	"net/url"
@@ -163,7 +165,7 @@ func (h *Handler) renderGate(w http.ResponseWriter, r *http.Request, f files.Fil
 		}
 	}
 	status = cmp.Or(status, defaultStatus)
-	setPageHeaders(w)
+	setGateHeaders(w)
 	w.WriteHeader(status)
 	_ = gatePage.Execute(w, data)
 	return status
@@ -175,13 +177,30 @@ func setPageHeaders(w http.ResponseWriter) {
 	w.Header().Set("X-Frame-Options", "DENY")
 }
 
-func renderMessage(w http.ResponseWriter, status int, title, message, back string) {
+// gateCSP allows the page's one inline style and a form posted back to this
+// origin, and nothing else: no script, no framing, no <base>.
+var gateCSP = "default-src 'none'; script-src 'none'; style-src " + styleHash(pageCSS) +
+	"; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+
+// setGateHeaders is for the password and Hack Club sign-in pages, which take
+// what a visitor types. Uploaded HTML runs on this origin unsandboxed and
+// could open them with window.open and read the form; COOP cuts that opener.
+func setGateHeaders(w http.ResponseWriter) {
 	setPageHeaders(w)
+	w.Header().Set("Content-Security-Policy", gateCSP)
+	w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+}
+
+func renderMessage(w http.ResponseWriter, status int, title, message, back string) {
+	setGateHeaders(w)
 	w.WriteHeader(status)
 	_ = messagePage.Execute(w, map[string]string{"Title": title, "Message": message, "Back": back})
 }
 
-const pageStyle = `<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:28rem;margin:15vh auto;padding:0 1rem;color:#172026}input{display:block;width:100%;box-sizing:border-box;margin:.5rem 0 1rem;padding:.7rem;font:inherit;border:1px solid #b8c1cc;border-radius:6px}button,.button{display:inline-block;padding:.7rem 1rem;font:inherit;border:0;border-radius:6px;background:#172026;color:#fff;cursor:pointer;text-decoration:none}.hackclub{background:#ec3750}.error{color:#a00}.or{margin:1.5rem 0;color:#5a6b78}.hint{font-size:.9rem;color:#5a6b78}</style>`
+const pageCSS = `body{font-family:system-ui,-apple-system,sans-serif;max-width:28rem;margin:15vh auto;padding:0 1rem;color:#172026}input{display:block;width:100%;box-sizing:border-box;margin:.5rem 0 1rem;padding:.7rem;font:inherit;border:1px solid #b8c1cc;border-radius:6px}button,.button{display:inline-block;padding:.7rem 1rem;font:inherit;border:0;border-radius:6px;background:#172026;color:#fff;cursor:pointer;text-decoration:none}.hackclub{background:#ec3750}.error{color:#a00}.or{margin:1.5rem 0;color:#5a6b78}.hint{font-size:.9rem;color:#5a6b78}`
+
+const pageStyle = `<style>` + pageCSS + `</style>`
 
 var gatePage = template.Must(template.New("gate").Parse(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Access required</title>
@@ -201,3 +220,9 @@ var messagePage = template.Must(template.New("message").Parse(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>{{.Title}}</title>
 ` + pageStyle + `</head>
 <body><h1>{{.Title}}</h1><p>{{.Message}}</p>{{with .Back}}<p><a href="{{.}}">Back to the file</a></p>{{end}}</body></html>`))
+
+// styleHash is the CSP source that allows exactly one inline style block.
+func styleHash(css string) string {
+	sum := sha256.Sum256([]byte(css))
+	return "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
+}

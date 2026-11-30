@@ -64,7 +64,7 @@ func TestMarkdownRawForNonBrowsers(t *testing.T) {
 			t.Fatalf("%s vary: %q", name, h.Get("Vary"))
 		}
 		// Cloudflare ignores Vary, so neither form may sit in a shared cache.
-		if h.Get("Cache-Control") != "private, no-cache" {
+		if h.Get("Cache-Control") != "private, no-cache, no-transform" {
 			t.Fatalf("%s cache-control: %q", name, h.Get("Cache-Control"))
 		}
 	}

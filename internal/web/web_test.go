@@ -442,7 +442,7 @@ func TestSignedDownloadURL(t *testing.T) {
 	if rec.Code != 200 || rec.Body.String() != "one" {
 		t.Fatalf("signed download of v1 (password bypassed by signature): %d %q", rec.Code, rec.Body)
 	}
-	if cc := rec.Header().Get("Cache-Control"); cc != "private, no-store" {
+	if cc := rec.Header().Get("Cache-Control"); cc != "private, no-store, no-transform" {
 		t.Fatalf("signed download cache-control = %q", cc)
 	}
 	_, _ = e.files.Delete(context.Background(), f.ID)
@@ -538,6 +538,18 @@ type gatedBlobs struct {
 	gate       <-chan struct{}
 	once       sync.Once
 	onFirstGet func()
+	// partsDeleted, if set, is closed when the first part is deleted, which
+	// a completion does only after the link has recorded its file.
+	partsDeleted chan struct{}
+	deleteOnce   sync.Once
+}
+
+func (g *gatedBlobs) Delete(ctx context.Context, key string) error {
+	err := g.Memory.Delete(ctx, key)
+	if strings.HasPrefix(key, "uploads/") && g.partsDeleted != nil {
+		g.deleteOnce.Do(func() { close(g.partsDeleted) })
+	}
+	return err
 }
 
 func (g *gatedBlobs) Get(ctx context.Context, key string) (blob.Object, error) {
@@ -555,9 +567,9 @@ func (g *gatedBlobs) Get(ctx context.Context, key string) (blob.Object, error) {
 }
 
 func TestChunkedSignedUploadPolls202UntilComplete(t *testing.T) {
-	gate := make(chan struct{})
+	gate, partsDeleted := make(chan struct{}), make(chan struct{})
 	svc, err := files.Open(context.Background(), files.Config{
-		DatabaseURL: pgtest.New(t), Blobs: &gatedBlobs{Memory: blob.NewMemory(), gate: gate},
+		DatabaseURL: pgtest.New(t), Blobs: &gatedBlobs{Memory: blob.NewMemory(), gate: gate, partsDeleted: partsDeleted},
 		BaseURL: "https://files.example.com", Retention: 30 * 24 * time.Hour, MaxBytes: 1 << 20,
 		CompleteWait: 20 * time.Millisecond,
 	})
@@ -584,8 +596,16 @@ func TestChunkedSignedUploadPolls202UntilComplete(t *testing.T) {
 		t.Fatalf("poll 1: %d %s", rec.Code, rec.Body)
 	}
 
-	// Release the join; the next poll receives 201 Created with the assembled File.
+	// Release the join and wait until it has finished: it records the file
+	// on the link, then deletes the parts. The join runs in the background, so
+	// the next poll must not depend on it finishing within CompleteWait.
 	close(gate)
+	select {
+	case <-partsDeleted:
+	case <-time.After(30 * time.Second):
+		t.Fatal("background join did not finish")
+	}
+	// The next poll receives 201 Created with the assembled File.
 	rec = e.do(httptest.NewRequest(http.MethodPost, path+"?complete=2&name=big.zip", nil))
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("poll 2: %d %s", rec.Code, rec.Body)
@@ -822,4 +842,61 @@ func TestCurlChunkedKilledRunResumesAfterPurge(t *testing.T) {
 		t.Fatal("SHA-256 mismatch")
 	}
 	t.Logf("killed at part 2; purge at +61m retained part 1; rerun sent only parts 2 and 3; SHA-256=%x", gotHash)
+}
+
+func TestChunkedPartsOverTheCapGet413(t *testing.T) {
+	e := newEnv(t) // MaxBytes 1 MiB
+	path := e.link(t, files.UploadLinkInput{})
+	put := func(n, size int) *httptest.ResponseRecorder {
+		return e.do(httptest.NewRequest(http.MethodPut, fmt.Sprintf("%s?part=%d", path, n), strings.NewReader(strings.Repeat("x", size))))
+	}
+	if rec := put(1, 700<<10); rec.Code != http.StatusOK {
+		t.Fatalf("part 1: %d %s", rec.Code, rec.Body)
+	}
+	rec := put(2, 400<<10)
+	if rec.Code != http.StatusRequestEntityTooLarge || !strings.Contains(rec.Body.String(), "per-file cap of 1 MiB") {
+		t.Fatalf("part 2 over the cap: %d %s", rec.Code, rec.Body)
+	}
+	if rec := put(2, 300<<10); rec.Code != http.StatusOK {
+		t.Fatalf("part 2 under the cap: %d %s", rec.Code, rec.Body)
+	}
+	rec = e.do(httptest.NewRequest(http.MethodPost, path+"?complete=2&name=big.bin", nil))
+	if rec.Code != http.StatusCreated || decodeFile(t, rec).Size != 1000<<10 {
+		t.Fatalf("complete: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// curl -F labels the part application/octet-stream; a type set on the link
+// wins, for the single-request and the chunked commands alike.
+func TestUploadLinkContentTypeOverHTTP(t *testing.T) {
+	e := newEnv(t)
+	const typ = "application/vnd.example+json"
+	stored := func(rec *httptest.ResponseRecorder) string {
+		t.Helper()
+		f := decodeFile(t, rec)
+		v, err := e.files.Versions(context.Background(), f.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v[0].ContentType
+	}
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	part, _ := mw.CreateFormFile("file", "data.bin")
+	_, _ = part.Write([]byte(`{"a":1}`))
+	_ = mw.Close()
+	req := httptest.NewRequest(http.MethodPost, e.link(t, files.UploadLinkInput{ContentType: typ}), &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	if rec := e.do(req); rec.Code != http.StatusCreated || stored(rec) != typ {
+		t.Fatalf("curl: %d %s", rec.Code, rec.Body)
+	}
+
+	path := e.link(t, files.UploadLinkInput{ContentType: typ})
+	if rec := e.do(httptest.NewRequest(http.MethodPut, path+"?part=1", strings.NewReader(`{"b":2}`))); rec.Code != http.StatusOK {
+		t.Fatalf("part: %d %s", rec.Code, rec.Body)
+	}
+	if rec := e.do(httptest.NewRequest(http.MethodPost, path+"?complete=1&name=big.bin", nil)); rec.Code != http.StatusCreated || stored(rec) != typ {
+		t.Fatalf("curl_chunked: %d %s", rec.Code, rec.Body)
+	}
 }

@@ -513,3 +513,65 @@ func TestActiveUploadRetainsEarlyParts(t *testing.T) {
 		t.Fatalf("inactive parts retained: %d %v", n, err)
 	}
 }
+
+// A link's content type wins over whatever the uploader's curl sends (it
+// labels -F parts application/octet-stream), for single, chunked and
+// replacement uploads. Without one, the type is detected as before.
+func TestUploadLinkContentType(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	const typ = "application/vnd.example+json; charset=utf-8"
+	newLink := func(in UploadLinkInput) UploadLink {
+		t.Helper()
+		in.ExpiresAt = h.clock.t.Add(time.Hour)
+		link, err := h.svc.CreateUploadLink(ctx, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return link
+	}
+	current := func(f File) string {
+		t.Helper()
+		v, err := h.svc.Versions(ctx, f.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v[0].ContentType
+	}
+
+	single := newLink(UploadLinkInput{Name: "data.bin", ContentType: typ})
+	f, err := h.svc.UploadWithLink(ctx, single.ID, LinkUpload{ContentType: "application/octet-stream", Body: strings.NewReader("{}"), Size: -1})
+	if err != nil || current(f) != typ {
+		t.Fatalf("single: %v %q", err, current(f))
+	}
+
+	chunked := newLink(UploadLinkInput{Name: "big.bin", ContentType: " Text/CSV "})
+	key := LinkPartKey(chunked.ID)
+	if _, err := h.svc.PutPart(ctx, key, 1, strings.NewReader("a,b\n"), -1); err != nil {
+		t.Fatal(err)
+	}
+	f, err = h.svc.CompleteParts(ctx, key, 1, func(ctx context.Context, body io.Reader) (File, error) {
+		return h.svc.UploadWithLink(ctx, chunked.ID, LinkUpload{Body: body, Size: -1})
+	})
+	if err != nil || current(f) != "text/csv" {
+		t.Fatalf("chunked: %v %q", err, current(f))
+	}
+
+	replace := newLink(UploadLinkInput{FileID: f.ID, ContentType: "text/plain; charset=utf-8"})
+	f, err = h.svc.UploadWithLink(ctx, replace.ID, LinkUpload{ContentType: "application/octet-stream", Body: strings.NewReader("x,y\n"), Size: -1})
+	if err != nil || f.Version != 2 || current(f) != "text/plain; charset=utf-8" {
+		t.Fatalf("replace: %v %+v %q", err, f, current(f))
+	}
+
+	detected := newLink(UploadLinkInput{Name: "notes.md"})
+	f, err = h.svc.UploadWithLink(ctx, detected.ID, LinkUpload{ContentType: "application/octet-stream", Body: strings.NewReader("# hi"), Size: -1})
+	if err != nil || current(f) != "text/markdown; charset=utf-8" {
+		t.Fatalf("detected: %v %q", err, current(f))
+	}
+
+	for _, bad := range []string{"not a type", "text/", "text/plain; charset", "text/plain\r\nX-Evil: 1"} {
+		if _, err := h.svc.CreateUploadLink(ctx, UploadLinkInput{Name: "x.bin", ContentType: bad, ExpiresAt: h.clock.t.Add(time.Hour)}); !errors.Is(err, ErrInvalid) {
+			t.Errorf("content type %q: %v", bad, err)
+		}
+	}
+}

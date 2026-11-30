@@ -23,6 +23,8 @@ import (
 
 func TestMain(m *testing.M) { pgtest.Main(m) }
 
+const testSecret = "mcp-test-secret-0123456789-abcdef"
+
 func connect(t *testing.T) *mcp.ClientSession {
 	t.Helper()
 	s, _ := connectWithService(t)
@@ -39,7 +41,7 @@ func connectWithService(t *testing.T) (*mcp.ClientSession, *files.Service) {
 		t.Fatal(err)
 	}
 	t.Cleanup(svc.Close)
-	a := auth.NewService(auth.Config{Secret: "mcp-test-secret-0123456789-abcdef", BaseURL: "https://files.example.com"})
+	a := auth.NewService(auth.Config{Secret: testSecret, BaseURL: "https://files.example.com"})
 	server := New(Config{Files: svc, Auth: a, Fetcher: fetch.New(fetch.Options{AllowPrivate: true}), Version: "test"})
 	st, ct := mcp.NewInMemoryTransports()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -469,7 +471,7 @@ func TestExpiryTools(t *testing.T) {
 	}
 	var link uploadURLOutput
 	ok(t, call(t, s, "create_upload_url", map[string]any{"name": "linked.txt", "expires_in_days": 1}), &link)
-	a := auth.NewService(auth.Config{Secret: "mcp-test-secret-0123456789-abcdef", BaseURL: "https://files.example.com"})
+	a := auth.NewService(auth.Config{Secret: testSecret, BaseURL: "https://files.example.com"})
 	linkID, err := a.VerifyUpload(strings.TrimPrefix(link.UploadURL, "https://files.example.com/upload/"))
 	if err != nil {
 		t.Fatal(err)
@@ -490,5 +492,229 @@ func TestExpiryTools(t *testing.T) {
 	}
 	if !call(t, s, "create_upload_url", map[string]any{"file": id, "expires_at": deadline}).IsError {
 		t.Fatal("replacement expiry accepted")
+	}
+}
+
+// schemaProperty returns a tool's input schema property, or nil.
+func schemaProperty(t *testing.T, s *mcp.ClientSession, tool, property string) map[string]any {
+	t.Helper()
+	tools, err := s.ListTools(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, candidate := range tools.Tools {
+		if candidate.Name != tool {
+			continue
+		}
+		data, _ := json.Marshal(candidate.InputSchema)
+		var schema struct {
+			Properties map[string]map[string]any `json:"properties"`
+		}
+		if err := json.Unmarshal(data, &schema); err != nil {
+			t.Fatal(err)
+		}
+		return schema.Properties[property]
+	}
+	t.Fatalf("no tool %s", tool)
+	return nil
+}
+
+// useGrant uploads through a create_upload_url grant, as its curl would.
+func useGrant(t *testing.T, svc *files.Service, up uploadURLOutput, name, body string) files.File {
+	t.Helper()
+	a := auth.NewService(auth.Config{Secret: testSecret, BaseURL: "https://files.example.com"})
+	linkID, err := a.VerifyUpload(strings.TrimPrefix(up.UploadURL, "https://files.example.com/upload/"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := svc.UploadWithLink(t.Context(), linkID, files.LinkUpload{Name: name, ContentType: "application/octet-stream", Body: strings.NewReader(body), Size: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func TestUploadURLContentType(t *testing.T) {
+	s, svc := connectWithService(t)
+	if p := schemaProperty(t, s, "create_upload_url", "content_type"); p == nil || !strings.Contains(fmt.Sprint(p["description"]), "MIME") {
+		t.Fatalf("create_upload_url schema lacks content_type: %v", p)
+	}
+	stored := func(f files.File) string {
+		t.Helper()
+		v, err := svc.Versions(t.Context(), f.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v[0].ContentType
+	}
+	var up uploadURLOutput
+	ok(t, call(t, s, "create_upload_url", map[string]any{"name": "data.bin", "content_type": "application/geo+json"}), &up)
+	f := useGrant(t, svc, up, "", `{"type":"FeatureCollection"}`)
+	if stored(f) != "application/geo+json" {
+		t.Fatalf("new file type %q", stored(f))
+	}
+	ok(t, call(t, s, "create_upload_url", map[string]any{"file": f.ID, "content_type": "text/plain; charset=utf-8"}), &up)
+	if f = useGrant(t, svc, up, "", "plain now"); stored(f) != "text/plain; charset=utf-8" || f.Version != 2 {
+		t.Fatalf("replacement type %q (v%d)", stored(f), f.Version)
+	}
+	ok(t, call(t, s, "create_upload_url", map[string]any{"name": "notes.md"}), &up)
+	if f = useGrant(t, svc, up, "", "# hi"); stored(f) != "text/markdown; charset=utf-8" {
+		t.Fatalf("detected type %q", stored(f))
+	}
+	if res := call(t, s, "create_upload_url", map[string]any{"name": "x.bin", "content_type": "not a type"}); !res.IsError || !strings.Contains(text(res), "content_type") {
+		t.Fatalf("bad content_type: %s", text(res))
+	}
+}
+
+// Every tool that takes file also takes the names agents guess for it, each
+// described as an alias so the canonical name stays obvious.
+func TestFileAliasesInSchemas(t *testing.T) {
+	s := connect(t)
+	tools, err := s.ListTools(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withFile := 0
+	for _, tool := range tools.Tools {
+		if schemaProperty(t, s, tool.Name, "file") == nil {
+			continue
+		}
+		withFile++
+		aliases := []string{"id", "url", "namespace", "name"}
+		if tool.Name == "create_upload_url" {
+			aliases = []string{"id", "url"} // its namespace and name are for a new file
+		}
+		for _, alias := range aliases {
+			p := schemaProperty(t, s, tool.Name, alias)
+			if p == nil || !strings.Contains(strings.ToLower(fmt.Sprint(p["description"])), "alias of file") {
+				t.Errorf("%s.%s: %v", tool.Name, alias, p)
+			}
+		}
+	}
+	if withFile < 15 {
+		t.Fatalf("only %d tools take file", withFile)
+	}
+	for tool, alias := range map[string]string{"list_files": "q", "upload_file": "filename", "create_upload_url": "filename"} {
+		canonical := map[string]string{"q": "query", "filename": "name"}[alias]
+		if p := schemaProperty(t, s, tool, alias); p == nil || !strings.Contains(strings.ToLower(fmt.Sprint(p["description"])), "alias of "+canonical) {
+			t.Errorf("%s.%s: %v", tool, alias, p)
+		}
+	}
+}
+
+func TestFileAliases(t *testing.T) {
+	s := connect(t)
+	var f, other files.File
+	ok(t, call(t, s, "upload_file", map[string]any{"filename": "notes.txt", "content_text": "one"}), &f)
+	if f.Name != "notes.txt" {
+		t.Fatalf("filename alias: %+v", f)
+	}
+	ok(t, call(t, s, "upload_file", map[string]any{"name": "other.txt", "content_text": "two", "namespace": f.Namespace}), &other)
+
+	var got fileDetail
+	for _, args := range []map[string]any{
+		{"id": f.ID},
+		{"url": f.URL},
+		{"namespace": f.Namespace, "name": f.Name},
+		{"namespace": f.URL[:strings.LastIndex(f.URL, "/")+1], "name": f.Name}, // a namespace URL
+		{"file": f.ID, "url": f.URL},                                           // two names for one file
+		{"file": f.ID, "id": f.ID, "namespace": f.Namespace, "name": f.Name},
+	} {
+		ok(t, call(t, s, "get_file", args), &got)
+		if got.ID != f.ID {
+			t.Fatalf("get_file %v = %+v", args, got.File)
+		}
+	}
+	var read readOutput
+	ok(t, call(t, s, "read_file", map[string]any{"url": f.URL}), &read)
+	if read.Text != "one" {
+		t.Fatalf("read_file by url: %+v", read)
+	}
+	var down downloadURLOutput
+	ok(t, call(t, s, "create_download_url", map[string]any{"namespace": f.Namespace, "name": f.Name}), &down)
+	var reqs requestLogOutput
+	ok(t, call(t, s, "get_request_log", map[string]any{"namespace": f.Namespace, "name": f.Name}), &reqs)
+	ok(t, call(t, s, "get_request_log", map[string]any{"namespace": f.Namespace}), &reqs) // namespace alone still filters
+	var events accessLogOutput
+	ok(t, call(t, s, "get_access_log", map[string]any{"id": f.ID}), &events)
+	var renamed files.File
+	ok(t, call(t, s, "rename_file", map[string]any{"namespace": f.Namespace, "name": "notes.txt", "new_name": "renamed.txt"}), &renamed)
+	if renamed.ID != f.ID || renamed.Name != "renamed.txt" {
+		t.Fatalf("rename by namespace+name: %+v", renamed)
+	}
+
+	var list listOutput
+	ok(t, call(t, s, "list_files", map[string]any{"q": "renamed"}), &list)
+	if len(list.Files) != 1 || list.Files[0].ID != f.ID {
+		t.Fatalf("list_files q: %+v", list)
+	}
+	var up uploadURLOutput
+	ok(t, call(t, s, "create_upload_url", map[string]any{"filename": "later.bin"}), &up)
+	if !strings.HasSuffix(up.URL, "/later.bin") {
+		t.Fatalf("create_upload_url filename: %+v", up)
+	}
+	ok(t, call(t, s, "create_upload_url", map[string]any{"id": f.ID}), &up)
+	if up.URL != renamed.URL {
+		t.Fatalf("create_upload_url id: %+v", up)
+	}
+
+	// Conflicting values are refused, naming both.
+	for _, c := range []struct {
+		tool  string
+		args  map[string]any
+		names []string
+	}{
+		{"get_file", map[string]any{"file": f.ID, "id": other.ID}, []string{"file", "id"}},
+		{"get_file", map[string]any{"file": f.ID, "url": other.URL}, []string{"file", "url"}},
+		{"get_file", map[string]any{"id": f.ID, "namespace": other.Namespace, "name": other.Name}, []string{"id", "namespace"}},
+		{"delete_file", map[string]any{"file": other.ID, "url": renamed.URL}, []string{"file", "url"}},
+		{"create_upload_url", map[string]any{"file": f.ID, "id": other.ID}, []string{"file", "id"}},
+		{"list_files", map[string]any{"query": "a", "q": "b"}, []string{"query", "q"}},
+		{"upload_file", map[string]any{"name": "a.txt", "filename": "b.txt", "content_text": "x"}, []string{"name", "filename"}},
+		{"create_upload_url", map[string]any{"name": "a.txt", "filename": "b.txt"}, []string{"name", "filename"}},
+	} {
+		res := call(t, s, c.tool, c.args)
+		msg := text(res)
+		if !res.IsError || !strings.Contains(msg, c.names[0]) || !strings.Contains(msg, c.names[1]) {
+			t.Errorf("%s %v: %v %s", c.tool, c.args, res.IsError, msg)
+		}
+	}
+	var still fileDetail
+	ok(t, call(t, s, "get_file", map[string]any{"file": other.ID}), &still)
+	if still.DeletedAt != nil {
+		t.Fatal("a conflicting delete_file deleted a file")
+	}
+	// Half of namespace+name is an error, not a guess.
+	for _, args := range []map[string]any{{"namespace": f.Namespace}, {"name": "renamed.txt"}} {
+		if res := call(t, s, "get_file", args); !res.IsError || !strings.Contains(text(res), "namespace") {
+			t.Errorf("get_file %v: %s", args, text(res))
+		}
+	}
+}
+
+// namespace+name goes through exactly the lookup file uses: whatever file
+// cannot reach (a deleted file by name, a name that does not exist), the
+// alias cannot reach either, with the same answer.
+func TestNamespaceNameUsesTheFileLookup(t *testing.T) {
+	s := connect(t)
+	var gone, restricted files.File
+	ok(t, call(t, s, "upload_file", map[string]any{"name": "gone.txt", "content_text": "secret"}), &gone)
+	ok(t, call(t, s, "upload_file", map[string]any{"name": "locked.txt", "content_text": "locked", "namespace": gone.Namespace, "password": "pw"}), &restricted)
+	ok(t, call(t, s, "delete_file", map[string]any{"file": gone.ID}), &gone)
+
+	for _, name := range []string{"gone.txt", "missing.txt", "locked.txt"} {
+		for _, tool := range []string{"get_file", "read_file", "create_download_url", "list_versions"} {
+			byFile := call(t, s, tool, map[string]any{"file": gone.Namespace + "/" + name})
+			byName := call(t, s, tool, map[string]any{"namespace": gone.Namespace, "name": name})
+			if byFile.IsError != byName.IsError || byFile.IsError && text(byFile) != text(byName) {
+				t.Errorf("%s %s: file gave %v %q, namespace+name gave %v %q", tool, name, byFile.IsError, text(byFile), byName.IsError, text(byName))
+			}
+			if name != "locked.txt" && !byName.IsError {
+				t.Errorf("%s reached %s by namespace+name", tool, name)
+			}
+			if name == "locked.txt" && tool == "get_file" && !strings.Contains(text(byName), restricted.ID) {
+				t.Errorf("namespace+name did not find the same file: %s", text(byName))
+			}
+		}
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 	"time"
 
@@ -51,13 +52,42 @@ func socketIP(r *http.Request) string {
 	return host
 }
 
+// stripQuery is how a referrer is logged: without its query string,
+// fragment, user info, or the token of an /upload/ or /download/ link.
 func stripQuery(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil || raw == "" {
 		return ""
 	}
 	u.RawQuery, u.Fragment, u.User = "", "", nil
+	if u.Opaque != "" {
+		opaque, err := url.PathUnescape(u.Opaque)
+		if err != nil {
+			return u.Scheme + ":"
+		}
+		if redacted, ok := redactLinkToken(opaque); ok {
+			u.Opaque = redacted
+		}
+	}
+	if redacted, ok := redactLinkToken(u.Path); ok {
+		u.Path, u.RawPath = redacted, ""
+	}
 	return u.String()
+}
+
+// redactLinkToken cuts a decoded path that, once cleaned, is an upload or
+// download link (any case) down to "/upload/" or "/download/". Those links
+// carry a bearer token in the next segment.
+func redactLinkToken(p string) (string, bool) {
+	clean := path.Clean("/" + p)
+	first, rest, _ := strings.Cut(clean[1:], "/")
+	if rest == "" || !strings.EqualFold(first, "upload") && !strings.EqualFold(first, "download") {
+		return p, false
+	}
+	if strings.HasPrefix(p, "/") {
+		return "/" + first + "/", true
+	}
+	return first + "/", true
 }
 
 // countsAsView skips HEAD requests and the follow-up chunks of a range

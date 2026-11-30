@@ -275,3 +275,70 @@ func TestAdminIncludesPublicExpiry(t *testing.T) {
 		t.Fatalf("admin heading: %s", rec.Body)
 	}
 }
+
+// Upload and download links are bearer tokens in the path. A referrer that
+// holds one is logged without it, in both the access and the request log.
+func TestStripQueryRedactsLinkTokens(t *testing.T) {
+	cases := map[string]string{
+		"https://files.example.com/download/tok.en-123?x=1#f": "https://files.example.com/download/",
+		"https://files.example.com/upload/tok/parts/1":        "https://files.example.com/upload/",
+		"https://files.example.com/Download/TOK":              "https://files.example.com/Download/",
+		"https://files.example.com/UPLOAD/tok/":               "https://files.example.com/UPLOAD/",
+		"https://files.example.com//download//tok":            "https://files.example.com/download/",
+		"https://files.example.com/x/../download/tok":         "https://files.example.com/download/",
+		"https://files.example.com/%64ownload/tok":            "https://files.example.com/download/",
+		"https://files.example.com/download%2Ftok":            "https://files.example.com/download/",
+		"https://files.example.com/download":                  "https://files.example.com/download",
+		"https://files.example.com/download/":                 "https://files.example.com/download/",
+		"/download/tok":                                       "/download/",
+		"download/tok":                                        "download/",
+		"https:download/tok":                                  "https:download/",
+		"https://user:pw@files.example.com/upload/tok":        "https://files.example.com/upload/",
+		"https://chat.example/thread?token=leaky#frag":        "https://chat.example/thread",
+		"https://files.example.com/0b6c/downloads/report.pdf": "https://files.example.com/0b6c/downloads/report.pdf",
+		"https://files.example.com/0b6c/download/report.pdf":  "https://files.example.com/0b6c/download/report.pdf",
+		"https://files.example.com/uploader/tok":              "https://files.example.com/uploader/tok",
+		"":                                                    "",
+	}
+	for in, want := range cases {
+		if got := stripQuery(in); got != want {
+			t.Errorf("stripQuery(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestLinkTokensInReferrersAreNotLogged(t *testing.T) {
+	e := newEnv(t)
+	secretFile := e.upload(t, "secret.txt", "classified", "opensesame")
+	public := e.upload(t, "public.txt", "hi", "")
+	token := e.auth.SignDownload(auth.DownloadGrant{FileID: public.ID}, time.Hour)
+	for _, ref := range []string{
+		"https://files.example.com/download/" + token,
+		"https://files.example.com/upload/" + token + "/more",
+		"/DOWNLOAD/" + token,
+	} {
+		for _, f := range []files.File{secretFile, public} {
+			req := visitor(http.MethodGet, urlPath(f)+"?password=opensesame", "")
+			req.Header.Set("Referer", ref)
+			if rec := e.do(req); rec.Code != http.StatusOK {
+				t.Fatalf("%s: %d", f.Name, rec.Code)
+			}
+		}
+	}
+	events := e.events(t)
+	requests, err := e.files.ListRequests(context.Background(), files.RequestQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 3 || len(requests) != 6 {
+		t.Fatalf("events %d, requests %d", len(events), len(requests))
+	}
+	data, _ := json.Marshal(map[string]any{"events": events, "requests": requests})
+	if strings.Contains(string(data), token) {
+		t.Fatalf("a link token reached the logs: %s", data)
+	}
+	if events[0].Referer != "/DOWNLOAD/" || requests[0].Referer != "/DOWNLOAD/" ||
+		events[2].Referer != "https://files.example.com/download/" || requests[5].Referer != "https://files.example.com/download/" {
+		t.Fatalf("referrers: %+v %+v", events, requests)
+	}
+}

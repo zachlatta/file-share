@@ -42,19 +42,23 @@ https://files.zachlatta.com/<namespace-uuid>/<name>
 - **Audit log and admin dashboard.** Every access to a password- or email-protected file is
   recorded: views (and how access was granted), visitors turned away at the gate, wrong
   passwords, and Hack Club sign-ins, with IP, country, user agent, referrer (query string
-  removed) and the signed-in email. Signed download URLs for protected files are logged too.
+  removed, and cut to `/upload/` or `/download/` when it is a signed link, so no link token is
+  stored) and the signed-in email. Signed download URLs for protected files are logged too.
   Public views are not logged; automatic expiry is logged for every file. Browse it at `/admin` after signing in with `ADMIN_TOKEN`, or
   ask an agent through `get_access_log`. The log outlives purged files.
 - **Upload links, no secret.** `create_upload_url` returns a one-off signed URL, so an MCP
   client can upload a local or large file with plain `curl` and never holds `MCP_SECRET` or
   base64s big files through a chat message. The link fixes the name (optional: omit it to use
   the uploaded file's name), namespace, password and allowed emails; the upload only sends the
-  bytes. It works once: a second upload returns `410 Gone`. If the upload response was lost,
+  bytes. It can also fix the stored `content_type` (checked as a MIME type), which then wins over
+  the type curl sends; without one the type is detected from the name and bytes. It works once:
+  a second upload returns `410 Gone`. If the upload response was lost,
   query `GET <upload_url>?status` before retrying. A failed upload releases the link for a retry.
   The expiry is a deadline to start (default 60 minutes, max 24 hours).
   Once a part is stored, the upload stays valid until 24 hours after the latest stored part. Proxies cap request
   bodies (Cloudflare rejects bodies over 100 MB) and time out slow single-stream uploads, so
-  files over 20 MiB go up in parts: `PUT <url>?part=1..N` (each part 20 MiB or less), then poll
+  files over 20 MiB go up in parts: `PUT <url>?part=1..N` (each part 20 MiB or less; a part
+  that would take the stored parts past the per-file limit is refused with `413` and not kept), then poll
   `POST <url>?complete=N` (plus `&name=` if the link has no name), which assembles the parts in
   the background and returns `202 Accepted` (`{"status":"assembling"}`) if still running after
   60 seconds, then `201 Created` (or `200 OK` when replacing) with the file JSON once done. The
@@ -79,7 +83,11 @@ https://files.zachlatta.com/<namespace-uuid>/<name>
 | History | `rollback_file`, `delete_file`, `restore_file`, `purge_file` |
 | Manage | `rename_file`, `set_expiry`, `set_allowed_emails`, `set_password`, `remove_password` |
 
-Tools accept a file by ID, public URL, or `namespace/name`.
+Tools accept a file by ID, public URL, or `namespace/name`, passed as `file`. The names agents
+tend to guess also work: `id` or `url` for `file`, and `namespace` plus `name` (except on
+`create_upload_url` and `upload_file`, where those name a new file). They go through the same
+lookup as `file`, and two arguments naming different files are refused. `list_files` takes `q`
+for `query`, and the upload tools take `filename` for `name`.
 
 `upload_file` and `replace_file` take exactly one content source. An empty `content_text` or
 `content_base64` is a source: it makes an empty file (such as a `.nojekyll` placeholder) or blanks
@@ -127,6 +135,14 @@ This is the same design as the personal data warehouse:
   verified email from the userinfo endpoint, and stores it in an HMAC-signed, HttpOnly cookie
   scoped to that file's namespace. The OAuth `state` is signed and bound to the browser by a
   short-lived cookie, and it can only return to a `/<namespace>/…` path.
+
+- **The password and sign-in pages** take what a visitor types, and uploaded HTML runs on this
+  origin, so they send `Cross-Origin-Opener-Policy: same-origin` (an uploaded page that opens
+  them loses its handle) and a CSP that allows only their one inline style (by hash) and a
+  form posted back to this origin: no script, framing or `<base>`. The OAuth authorize page
+  gets the same CSP, with the client's registered redirect origin added to `form-action`
+  (browsers check it on the redirect after the form posts), and no COOP, because MCP
+  connectors open it in a popup and need `window.opener`.
 
 - **The admin dashboard** (`/admin`) takes `ADMIN_TOKEN`, which is separate from `MCP_SECRET`
   and only reads the audit log. The page keeps the token in memory and sends it as a bearer
@@ -176,6 +192,10 @@ instead of this API, so they never need the secret.
 
 - `GET /<ns>/<name>` serves the current version with range requests, ETags and
   `Content-Disposition: inline`. Add `?download` to get an attachment instead.
+- Every response carrying a file's bytes (including `206` and `304`, signed download URLs and
+  the API) has `no-transform` in `Cache-Control`, so a proxy may not alter them. Cloudflare Web
+  Analytics otherwise injects its beacon into HTML, and the bytes no longer match the stored
+  SHA-256. Pages the service renders (Markdown, password and sign-in pages) do not carry it.
 - `GET /<ns>/` serves `index.html` if the namespace has one.
 - A file miss returns `404` with `Cache-Control: no-store` so caches that honor origin headers
   can pick up a subsequent upload or restore at the same URL.
@@ -191,7 +211,7 @@ instead of this API, so they never need the secret.
   The page header has **Raw** (`?raw=1`, the bytes inline) and **Download** (`?download=1`)
   links; if the page was opened with `?password=`, the links carry it over. Both forms send
   `Vary: Accept, Sec-Fetch-Dest`; the page is `Cache-Control: private, no-store` and the bytes
-  `private, no-cache`, so no shared cache (Cloudflare ignores `Vary`) mixes them, and Markdown
+  `private, no-cache, no-transform`, so no shared cache (Cloudflare ignores `Vary`) mixes them, and Markdown
   is not cached at the edge. Each page view reads the file and renders it again.
   The stored charset is honoured (for example `iso-8859-1`, `windows-1252`); no charset means
   UTF-8. Files whose bytes are not valid in that charset, whose charset is unknown, or that
@@ -208,8 +228,9 @@ instead of this API, so they never need the secret.
 
 - Every file served from `/<ns>/<name>` adds a row to `file_requests`: time, method, status,
   the first byte sent and how many bytes actually went out, the file size, IP, country, user
-  agent, referrer and duration. Query strings are never stored and referrers lose theirs.
-- Audio and video are sent with `Cache-Control: private, no-cache`, so Cloudflare does not
+  agent, referrer and duration. Query strings are never stored and referrers lose theirs, along
+  with the token of any `/upload/` or `/download/` link.
+- Audio and video are sent with `Cache-Control: private, no-cache, no-transform`, so Cloudflare does not
   cache them and every range request a podcast player makes reaches the log.
 - `get_listening` (MCP) and `/admin` (Listening) merge each listener's byte ranges (a listener
   is one IP and user agent) into coverage per slice of the file. For a constant-bitrate MP3 a

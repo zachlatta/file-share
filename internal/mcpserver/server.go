@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net/url"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -43,6 +44,137 @@ type server struct {
 
 const fileRef = "The file: its ID, its public URL, or \"namespace/name\". Deleted files can only be referenced by ID."
 
+// FileAliases are the names agents guess for file. They mean the same.
+type FileAliases struct {
+	ID  string `json:"id,omitempty" jsonschema:"Alias of file."`
+	URL string `json:"url,omitempty" jsonschema:"Alias of file."`
+}
+
+// NameAlias addresses a file by namespace and name together, the same as
+// file "namespace/name".
+type NameAlias struct {
+	Namespace string `json:"namespace,omitempty" jsonschema:"With name: alias of file, as namespace/name. The namespace UUID or URL."`
+	Name      string `json:"name,omitempty" jsonschema:"With namespace: alias of file, as namespace/name."`
+}
+
+// namedRef is one way a call names a file, with the argument it came from.
+type namedRef struct{ field, value string }
+
+func (a FileAliases) refs(file string) []namedRef {
+	return []namedRef{{"file", file}, {"id", a.ID}, {"url", a.URL}}
+}
+
+// refs adds namespace+name to file's references. Either half alone is an
+// error rather than a guess.
+func (a NameAlias) refs(file string, aliases FileAliases) ([]namedRef, error) {
+	refs := aliases.refs(file)
+	namespace, name := strings.TrimSpace(a.Namespace), strings.TrimSpace(a.Name)
+	switch {
+	case namespace == "" && name == "":
+		return refs, nil
+	case namespace == "" || name == "":
+		return nil, fmt.Errorf("%w: namespace and name address a file together; give both, or use file", files.ErrInvalid)
+	}
+	return append(refs, namedRef{"namespace+name", nameRef(namespace, a.Name)}), nil
+}
+
+// nameRef writes namespace and name as the "namespace/name" reference that
+// file takes, so the alias goes through exactly the same lookup.
+func nameRef(namespace, name string) string {
+	namespace = strings.TrimSpace(namespace)
+	if u, err := url.Parse(namespace); err == nil && u.Scheme != "" && u.Host != "" {
+		namespace, _, _ = strings.Cut(strings.TrimPrefix(u.Path, "/"), "/")
+	}
+	// Resolve unescapes the reference; escape % so the name survives as is.
+	return strings.Trim(namespace, "/") + "/" + strings.ReplaceAll(name, "%", "%25")
+}
+
+// pickRef returns the one file reference among refs ("" if none). Several
+// are fine if they name the same file; if they differ, the call is refused.
+// Every reference is resolved by files.Resolve, the lookup file always used.
+func (s *server) pickRef(ctx context.Context, refs []namedRef) (string, error) {
+	var given []namedRef
+	for _, r := range refs {
+		if v := strings.TrimSpace(r.value); v != "" {
+			given = append(given, namedRef{r.field, v})
+		}
+	}
+	if len(given) == 0 {
+		return "", nil
+	}
+	first, firstID := given[0], ""
+	for _, r := range given[1:] {
+		if r.value == first.value {
+			continue
+		}
+		if firstID == "" {
+			f, err := s.files.Resolve(ctx, first.value)
+			if err != nil {
+				return "", err
+			}
+			firstID = f.ID
+		}
+		f, err := s.files.Resolve(ctx, r.value)
+		if err != nil {
+			return "", err
+		}
+		if f.ID != firstID {
+			return "", fmt.Errorf("%w: %s and %s name different files; give one", files.ErrInvalid, first.field, r.field)
+		}
+	}
+	return first.value, nil
+}
+
+// resolve finds the file a call names by file or an alias.
+func (s *server) resolve(ctx context.Context, file string, aliases FileAliases, byName NameAlias) (files.File, error) {
+	refs, err := byName.refs(file, aliases)
+	if err != nil {
+		return files.File{}, err
+	}
+	ref, err := s.pickRef(ctx, refs)
+	if err != nil {
+		return files.File{}, err
+	}
+	if ref == "" {
+		return files.File{}, fmt.Errorf("%w: file is required (its ID, URL or namespace/name)", files.ErrInvalid)
+	}
+	return s.files.Resolve(ctx, ref)
+}
+
+// logRef picks the optional file filter of a log tool, where namespace
+// alone filters by namespace and with name addresses a file.
+func (s *server) logRef(ctx context.Context, file string, aliases FileAliases, namespace, name string) (string, error) {
+	refs := aliases.refs(file)
+	if strings.TrimSpace(name) != "" {
+		byName, err := NameAlias{Namespace: namespace, Name: name}.refs("", FileAliases{})
+		if err != nil {
+			return "", err
+		}
+		refs = append(refs, byName...)
+	}
+	return s.pickRef(ctx, refs)
+}
+
+// logNamespace is a log tool's namespace filter: none when namespace and
+// name address one file, which the file filter already covers.
+func logNamespace(namespace, name string) string {
+	if strings.TrimSpace(name) != "" {
+		return ""
+	}
+	return strings.TrimSpace(namespace)
+}
+
+// alias returns value or its alias, refusing two different values.
+func alias(canonical, value, aliasName, aliasValue string) (string, error) {
+	if value != "" && aliasValue != "" && value != aliasValue {
+		return "", fmt.Errorf("%w: %s and %s differ; give one", files.ErrInvalid, canonical, aliasName)
+	}
+	if value != "" {
+		return value, nil
+	}
+	return aliasValue, nil
+}
+
 type ContentInput struct {
 	// ContentText and ContentBase64 are pointers so that an explicit empty
 	// string (an empty file) is a source, distinct from an omitted field.
@@ -58,7 +190,9 @@ type ExpiryInput struct {
 }
 
 type SetExpiryInput struct {
-	File string `json:"file" jsonschema:"The file: its ID, its public URL, or namespace/name."`
+	File string `json:"file,omitempty" jsonschema:"The file: its ID, its public URL, or namespace/name."`
+	FileAliases
+	NameAlias
 	ExpiryInput
 	expiryPresent bool
 }
@@ -81,6 +215,7 @@ func (in *SetExpiryInput) UnmarshalJSON(data []byte) error {
 type UploadInput struct {
 	ExpiryInput
 	Name          string   `json:"name,omitempty" jsonschema:"File name, which becomes the last part of the URL. May contain '/' to make folders. Defaults to the source_url's file name."`
+	Filename      string   `json:"filename,omitempty" jsonschema:"Alias of name."`
 	Namespace     string   `json:"namespace,omitempty" jsonschema:"Existing namespace to add this file to (to group files, e.g. a small website): the namespace UUID or URL of an earlier upload. Omit to create a new unguessable namespace; you cannot choose a new one."`
 	Password      string   `json:"password,omitempty" jsonschema:"Optional password visitors must enter to open the file."`
 	AllowedEmails []string `json:"allowed_emails,omitempty" jsonschema:"Optional: only these people can open the file, after signing in with Hack Club Auth. Exact addresses, or '@domain.com' for a whole domain. Preferred over a password for sharing with specific people."`
@@ -88,51 +223,68 @@ type UploadInput struct {
 }
 
 type ReplaceInput struct {
-	File            string `json:"file" jsonschema:"The file: its ID, its public URL, or namespace/name."`
-	ExpectedVersion int    `json:"expected_version,omitempty" jsonschema:"Optional: the version you read before editing (from get_file). The call fails, changing nothing, if the file has moved past it, so concurrent edits are never silently lost; then re-read, merge and retry."`
+	File string `json:"file,omitempty" jsonschema:"The file: its ID, its public URL, or namespace/name."`
+	FileAliases
+	NameAlias
+	ExpectedVersion int `json:"expected_version,omitempty" jsonschema:"Optional: the version you read before editing (from get_file). The call fails, changing nothing, if the file has moved past it, so concurrent edits are never silently lost; then re-read, merge and retry."`
 	ContentInput
 }
 
 type FileInput struct {
-	File string `json:"file" jsonschema:"The file: its ID, its public URL, or namespace/name. Deleted files can only be referenced by ID."`
+	File string `json:"file,omitempty" jsonschema:"The file: its ID, its public URL, or namespace/name. Deleted files can only be referenced by ID."`
+	FileAliases
+	NameAlias
 }
 
 type ReadInput struct {
-	File     string `json:"file" jsonschema:"The file: its ID, its public URL, or namespace/name."`
-	Version  int    `json:"version,omitempty" jsonschema:"Version number to read. Default: current."`
-	MaxBytes int64  `json:"max_bytes,omitempty" jsonschema:"Refuse files larger than this (default 5 MiB, max 25 MiB). Use create_download_url for bigger files."`
+	File string `json:"file,omitempty" jsonschema:"The file: its ID, its public URL, or namespace/name."`
+	FileAliases
+	NameAlias
+	Version  int   `json:"version,omitempty" jsonschema:"Version number to read. Default: current."`
+	MaxBytes int64 `json:"max_bytes,omitempty" jsonschema:"Refuse files larger than this (default 5 MiB, max 25 MiB). Use create_download_url for bigger files."`
 }
 
 type ListInput struct {
 	Namespace string `json:"namespace,omitempty" jsonschema:"Only files in this namespace UUID."`
 	Query     string `json:"query,omitempty" jsonschema:"Case-insensitive substring of the file name."`
+	Q         string `json:"q,omitempty" jsonschema:"Alias of query."`
 	Deleted   bool   `json:"deleted,omitempty" jsonschema:"List deleted (restorable) files instead of live ones."`
 	Limit     int    `json:"limit,omitempty" jsonschema:"Max results (default 100, max 1000)."`
 	Offset    int    `json:"offset,omitempty"`
 }
 
 type RollbackInput struct {
-	File    string `json:"file" jsonschema:"The file: its ID, its public URL, or namespace/name."`
-	Version int    `json:"version" jsonschema:"The version number to make current again (see list_versions)."`
+	File string `json:"file,omitempty" jsonschema:"The file: its ID, its public URL, or namespace/name."`
+	FileAliases
+	NameAlias
+	Version int `json:"version" jsonschema:"The version number to make current again (see list_versions)."`
 }
 
 type RenameInput struct {
-	File    string `json:"file" jsonschema:"The file: its ID, its public URL, or namespace/name."`
+	File string `json:"file,omitempty" jsonschema:"The file: its ID, its public URL, or namespace/name."`
+	FileAliases
+	NameAlias
 	NewName string `json:"new_name" jsonschema:"New file name within the same namespace. Changes the URL."`
 }
 
 type PasswordInput struct {
-	File     string `json:"file" jsonschema:"The file: its ID, its public URL, or namespace/name."`
+	File string `json:"file,omitempty" jsonschema:"The file: its ID, its public URL, or namespace/name."`
+	FileAliases
+	NameAlias
 	Password string `json:"password" jsonschema:"The new password (max 72 bytes)."`
 }
 
 type EmailsInput struct {
-	File   string   `json:"file" jsonschema:"The file: its ID, its public URL, or namespace/name."`
+	File string `json:"file,omitempty" jsonschema:"The file: its ID, its public URL, or namespace/name."`
+	FileAliases
+	NameAlias
 	Emails []string `json:"emails" jsonschema:"The complete new list: email addresses, or '@domain.com' for a whole domain. An empty list removes the email restriction."`
 }
 
 type AccessLogInput struct {
-	File   string `json:"file,omitempty" jsonschema:"Only events for this file: its ID, public URL, or namespace/name. Omit for all files."`
+	File string `json:"file,omitempty" jsonschema:"Only events for this file: its ID, public URL, or namespace/name. Omit for all files."`
+	FileAliases
+	NameAlias
 	Event  string `json:"event,omitempty" jsonschema:"Only this event: view, denied, wrong_password, unlock, sign_in, sign_in_failed or expired."`
 	Search string `json:"search,omitempty" jsonschema:"Case-insensitive substring of the email, IP, user agent or file name."`
 	Before int64  `json:"before,omitempty" jsonschema:"Only events with an ID below this, for paging."`
@@ -144,8 +296,10 @@ type accessLogOutput struct {
 }
 
 type RequestLogInput struct {
-	File      string `json:"file,omitempty" jsonschema:"Only requests for this file: its ID, public URL, or namespace/name."`
-	Namespace string `json:"namespace,omitempty" jsonschema:"Only requests for files in this namespace (UUID)."`
+	File string `json:"file,omitempty" jsonschema:"Only requests for this file: its ID, public URL, or namespace/name."`
+	FileAliases
+	Name      string `json:"name,omitempty" jsonschema:"With namespace: alias of file, as namespace/name. Without name, namespace filters by namespace."`
+	Namespace string `json:"namespace,omitempty" jsonschema:"Only requests for files in this namespace (UUID). With name: alias of file, as namespace/name."`
 	Search    string `json:"search,omitempty" jsonschema:"Case-insensitive substring of the IP, user agent or file name."`
 	Since     string `json:"since,omitempty" jsonschema:"Only requests at or after this RFC 3339 time."`
 	Before    int64  `json:"before,omitempty" jsonschema:"Only requests with an ID below this, for paging."`
@@ -157,8 +311,10 @@ type requestLogOutput struct {
 }
 
 type ListeningInput struct {
-	File      string `json:"file,omitempty" jsonschema:"Only this file: its ID, public URL, or namespace/name."`
-	Namespace string `json:"namespace,omitempty" jsonschema:"Only files in this namespace (UUID), for example a podcast feed's."`
+	File string `json:"file,omitempty" jsonschema:"Only this file: its ID, public URL, or namespace/name."`
+	FileAliases
+	Name      string `json:"name,omitempty" jsonschema:"With namespace: alias of file, as namespace/name. Without name, namespace filters by namespace."`
+	Namespace string `json:"namespace,omitempty" jsonschema:"Only files in this namespace (UUID), for example a podcast feed's. With name: alias of file, as namespace/name."`
 	Since     string `json:"since,omitempty" jsonschema:"Only requests at or after this RFC 3339 time."`
 	Buckets   int    `json:"buckets,omitempty" jsonschema:"How many equal slices coverage splits each file into (default 100)."`
 }
@@ -168,26 +324,33 @@ type listeningOutput struct {
 }
 
 type PurgeInput struct {
-	File    string `json:"file" jsonschema:"The file: its ID, its public URL, or namespace/name."`
-	Confirm bool   `json:"confirm" jsonschema:"Must be true. Purging is immediate and irreversible: all versions are destroyed."`
+	File string `json:"file,omitempty" jsonschema:"The file: its ID, its public URL, or namespace/name."`
+	FileAliases
+	NameAlias
+	Confirm bool `json:"confirm" jsonschema:"Must be true. Purging is immediate and irreversible: all versions are destroyed."`
 }
 
 type UploadURLInput struct {
 	ExpiryInput
-	Name            string   `json:"name,omitempty" jsonschema:"Name for the new file. Omit to use the uploaded file's own name."`
-	Namespace       string   `json:"namespace,omitempty" jsonschema:"Existing namespace for the new file: the namespace UUID or URL of an earlier upload. Omit for a new namespace; you cannot choose a new one."`
-	Password        string   `json:"password,omitempty" jsonschema:"Optional password visitors must enter to open the new file."`
-	AllowedEmails   []string `json:"allowed_emails,omitempty" jsonschema:"Optional: only these people can open the new file, after signing in with Hack Club Auth. Exact addresses, or '@domain.com' for a whole domain."`
-	File            string   `json:"file,omitempty" jsonschema:"To replace an existing file instead: its ID, URL or namespace/name. Its name, password and allowed emails are kept."`
-	ExpectedVersion int      `json:"expected_version,omitempty" jsonschema:"With file: the version you read before editing. The upload is refused if the file has moved past it by then."`
-	ExpiresMinutes  int      `json:"expires_minutes,omitempty" jsonschema:"Deadline to start uploading (default 60 minutes, max 1440). Stored parts extend it until 24 hours after the latest part."`
-	LocalPath       string   `json:"local_path,omitempty" jsonschema:"Path on the machine that will run curl. The service uses it to fill in the returned commands. Omit to get a LOCAL_FILE placeholder."`
+	Name          string   `json:"name,omitempty" jsonschema:"Name for the new file. Omit to use the uploaded file's own name."`
+	Filename      string   `json:"filename,omitempty" jsonschema:"Alias of name."`
+	Namespace     string   `json:"namespace,omitempty" jsonschema:"Existing namespace for the new file: the namespace UUID or URL of an earlier upload. Omit for a new namespace; you cannot choose a new one."`
+	Password      string   `json:"password,omitempty" jsonschema:"Optional password visitors must enter to open the new file."`
+	AllowedEmails []string `json:"allowed_emails,omitempty" jsonschema:"Optional: only these people can open the new file, after signing in with Hack Club Auth. Exact addresses, or '@domain.com' for a whole domain."`
+	File          string   `json:"file,omitempty" jsonschema:"To replace an existing file instead: its ID, URL or namespace/name. Its name, password and allowed emails are kept."`
+	FileAliases
+	ExpectedVersion int    `json:"expected_version,omitempty" jsonschema:"With file: the version you read before editing. The upload is refused if the file has moved past it by then."`
+	ExpiresMinutes  int    `json:"expires_minutes,omitempty" jsonschema:"Deadline to start uploading (default 60 minutes, max 1440). Stored parts extend it until 24 hours after the latest part."`
+	LocalPath       string `json:"local_path,omitempty" jsonschema:"Path on the machine that will run curl. The service uses it to fill in the returned commands. Omit to get a LOCAL_FILE placeholder."`
+	ContentType     string `json:"content_type,omitempty" jsonschema:"MIME type to store the uploaded file with, for a new file or a replacement (e.g. application/geo+json). Overrides the type curl sends. Optional: detected from the name and content when omitted."`
 }
 
 type DownloadURLInput struct {
-	File           string `json:"file" jsonschema:"The file: its ID, its public URL, or namespace/name."`
-	Version        int    `json:"version,omitempty" jsonschema:"Version number. Default: current."`
-	ExpiresMinutes int    `json:"expires_minutes,omitempty" jsonschema:"How long the URL works (default 60, max 10080)."`
+	File string `json:"file,omitempty" jsonschema:"The file: its ID, its public URL, or namespace/name."`
+	FileAliases
+	NameAlias
+	Version        int `json:"version,omitempty" jsonschema:"Version number. Default: current."`
+	ExpiresMinutes int `json:"expires_minutes,omitempty" jsonschema:"How long the URL works (default 60, max 10080)."`
 }
 
 type Empty struct{}
@@ -351,6 +514,10 @@ func (s *server) content(ctx context.Context, in ContentInput) (body io.Reader, 
 }
 
 func (s *server) upload(ctx context.Context, in UploadInput) (files.File, error) {
+	var err error
+	if in.Name, err = alias("name", in.Name, "filename", in.Filename); err != nil {
+		return files.File{}, err
+	}
 	expiry, err := s.files.ResolveExpiry(in.ExpiresAt, in.ExpiresInDays)
 	if err != nil {
 		return files.File{}, err
@@ -375,7 +542,7 @@ func (s *server) upload(ctx context.Context, in UploadInput) (files.File, error)
 }
 
 func (s *server) replace(ctx context.Context, in ReplaceInput) (files.File, error) {
-	f, err := s.files.Resolve(ctx, in.File)
+	f, err := s.resolve(ctx, in.File, in.FileAliases, in.NameAlias)
 	if err != nil {
 		return files.File{}, err
 	}
@@ -388,7 +555,7 @@ func (s *server) replace(ctx context.Context, in ReplaceInput) (files.File, erro
 }
 
 func (s *server) read(ctx context.Context, _ *mcp.CallToolRequest, in ReadInput) (*mcp.CallToolResult, readOutput, error) {
-	f, err := s.files.Resolve(ctx, in.File)
+	f, err := s.resolve(ctx, in.File, in.FileAliases, in.NameAlias)
 	if err != nil {
 		return nil, readOutput{}, err
 	}
@@ -438,6 +605,10 @@ func isText(mediaType string) bool {
 }
 
 func (s *server) uploadURL(ctx context.Context, in UploadURLInput) (uploadURLOutput, error) {
+	var err error
+	if in.Name, err = alias("name", in.Name, "filename", in.Filename); err != nil {
+		return uploadURLOutput{}, err
+	}
 	expiry, err := s.files.ResolveExpiry(in.ExpiresAt, in.ExpiresInDays)
 	if err != nil {
 		return uploadURLOutput{}, err
@@ -446,9 +617,14 @@ func (s *server) uploadURL(ctx context.Context, in UploadURLInput) (uploadURLOut
 	link := files.UploadLinkInput{
 		Namespace: in.Namespace, Name: in.Name, Password: in.Password, AllowedEmails: in.AllowedEmails,
 		Client: client(ctx), ExpiresAt: time.Now().Add(ttl), ExpectedVersion: in.ExpectedVersion, FileExpiresAt: expiry,
+		ContentType: in.ContentType,
 	}
-	if in.File != "" {
-		f, err := s.files.Resolve(ctx, in.File)
+	ref, err := s.pickRef(ctx, in.FileAliases.refs(in.File))
+	if err != nil {
+		return uploadURLOutput{}, err
+	}
+	if ref != "" {
+		f, err := s.files.Resolve(ctx, ref)
 		if err != nil {
 			return uploadURLOutput{}, err
 		}
@@ -498,7 +674,7 @@ func shellQuote(s string) string {
 }
 
 func (s *server) downloadURL(ctx context.Context, in DownloadURLInput) (downloadURLOutput, error) {
-	f, err := s.files.Resolve(ctx, in.File)
+	f, err := s.resolve(ctx, in.File, in.FileAliases, in.NameAlias)
 	if err != nil {
 		return downloadURLOutput{}, err
 	}
@@ -517,7 +693,7 @@ func clamp(v, def, max int) int {
 }
 
 func (s *server) get(ctx context.Context, in FileInput) (fileDetail, error) {
-	f, err := s.files.Resolve(ctx, in.File)
+	f, err := s.resolve(ctx, in.File, in.FileAliases, in.NameAlias)
 	if err != nil {
 		return fileDetail{}, err
 	}
@@ -526,7 +702,11 @@ func (s *server) get(ctx context.Context, in FileInput) (fileDetail, error) {
 }
 
 func (s *server) list(ctx context.Context, in ListInput) (listOutput, error) {
-	list, err := s.files.List(ctx, files.ListOptions{Namespace: in.Namespace, Query: in.Query, Deleted: in.Deleted, Limit: in.Limit, Offset: in.Offset})
+	query, err := alias("query", in.Query, "q", in.Q)
+	if err != nil {
+		return listOutput{}, err
+	}
+	list, err := s.files.List(ctx, files.ListOptions{Namespace: in.Namespace, Query: query, Deleted: in.Deleted, Limit: in.Limit, Offset: in.Offset})
 	if list == nil {
 		list = []files.File{}
 	}
@@ -534,7 +714,7 @@ func (s *server) list(ctx context.Context, in ListInput) (listOutput, error) {
 }
 
 func (s *server) versions(ctx context.Context, in FileInput) (versionsOutput, error) {
-	f, err := s.files.Resolve(ctx, in.File)
+	f, err := s.resolve(ctx, in.File, in.FileAliases, in.NameAlias)
 	if err != nil {
 		return versionsOutput{}, err
 	}
@@ -542,8 +722,8 @@ func (s *server) versions(ctx context.Context, in FileInput) (versionsOutput, er
 	return versionsOutput{Versions: v}, err
 }
 
-func (s *server) withFile(ctx context.Context, ref string, fn func(files.File) (files.File, error)) (files.File, error) {
-	f, err := s.files.Resolve(ctx, ref)
+func (s *server) withFile(ctx context.Context, file string, aliases FileAliases, byName NameAlias, fn func(files.File) (files.File, error)) (files.File, error) {
+	f, err := s.resolve(ctx, file, aliases, byName)
 	if err != nil {
 		return files.File{}, err
 	}
@@ -551,46 +731,48 @@ func (s *server) withFile(ctx context.Context, ref string, fn func(files.File) (
 }
 
 func (s *server) rollback(ctx context.Context, in RollbackInput) (files.File, error) {
-	return s.withFile(ctx, in.File, func(f files.File) (files.File, error) { return s.files.Rollback(ctx, f.ID, in.Version, client(ctx)) })
+	return s.withFile(ctx, in.File, in.FileAliases, in.NameAlias, func(f files.File) (files.File, error) { return s.files.Rollback(ctx, f.ID, in.Version, client(ctx)) })
 }
 
 func (s *server) rename(ctx context.Context, in RenameInput) (files.File, error) {
-	return s.withFile(ctx, in.File, func(f files.File) (files.File, error) { return s.files.Rename(ctx, f.ID, in.NewName) })
+	return s.withFile(ctx, in.File, in.FileAliases, in.NameAlias, func(f files.File) (files.File, error) { return s.files.Rename(ctx, f.ID, in.NewName) })
 }
 
 func (s *server) delete(ctx context.Context, in FileInput) (files.File, error) {
-	return s.withFile(ctx, in.File, func(f files.File) (files.File, error) { return s.files.Delete(ctx, f.ID) })
+	return s.withFile(ctx, in.File, in.FileAliases, in.NameAlias, func(f files.File) (files.File, error) { return s.files.Delete(ctx, f.ID) })
 }
 
 func (s *server) restore(ctx context.Context, in FileInput) (files.File, error) {
-	return s.withFile(ctx, in.File, func(f files.File) (files.File, error) { return s.files.Restore(ctx, f.ID) })
+	return s.withFile(ctx, in.File, in.FileAliases, in.NameAlias, func(f files.File) (files.File, error) { return s.files.Restore(ctx, f.ID) })
 }
 
 func (s *server) setPassword(ctx context.Context, in PasswordInput) (files.File, error) {
 	if in.Password == "" {
 		return files.File{}, errors.New("password is required; use remove_password to clear it")
 	}
-	return s.withFile(ctx, in.File, func(f files.File) (files.File, error) { return s.files.SetPassword(ctx, f.ID, in.Password) })
+	return s.withFile(ctx, in.File, in.FileAliases, in.NameAlias, func(f files.File) (files.File, error) { return s.files.SetPassword(ctx, f.ID, in.Password) })
 }
 
 func (s *server) removePassword(ctx context.Context, in FileInput) (files.File, error) {
-	return s.withFile(ctx, in.File, func(f files.File) (files.File, error) { return s.files.SetPassword(ctx, f.ID, "") })
+	return s.withFile(ctx, in.File, in.FileAliases, in.NameAlias, func(f files.File) (files.File, error) { return s.files.SetPassword(ctx, f.ID, "") })
 }
 
 func (s *server) setAllowedEmails(ctx context.Context, in EmailsInput) (files.File, error) {
-	return s.withFile(ctx, in.File, func(f files.File) (files.File, error) { return s.files.SetAllowedEmails(ctx, f.ID, in.Emails) })
+	return s.withFile(ctx, in.File, in.FileAliases, in.NameAlias, func(f files.File) (files.File, error) { return s.files.SetAllowedEmails(ctx, f.ID, in.Emails) })
 }
 
 func (s *server) accessLog(ctx context.Context, in AccessLogInput) (accessLogOutput, error) {
 	q := files.AccessQuery{Event: in.Event, Search: in.Search, Before: in.Before, Limit: in.Limit}
-	if id, err := uuid.Parse(strings.TrimSpace(in.File)); err == nil {
-		q.FileID = id.String() // works for purged files too
-	} else if in.File != "" {
-		f, err := s.files.Resolve(ctx, in.File)
-		if err != nil {
-			return accessLogOutput{}, err
-		}
-		q.FileID = f.ID
+	refs, err := in.NameAlias.refs(in.File, in.FileAliases)
+	if err != nil {
+		return accessLogOutput{}, err
+	}
+	ref, err := s.pickRef(ctx, refs)
+	if err != nil {
+		return accessLogOutput{}, err
+	}
+	if q.FileID, err = s.fileID(ctx, ref); err != nil {
+		return accessLogOutput{}, err
 	}
 	events, err := s.files.ListAccess(ctx, q)
 	if events == nil {
@@ -621,7 +803,11 @@ func parseSince(v string) (time.Time, error) {
 }
 
 func (s *server) requestLog(ctx context.Context, in RequestLogInput) (requestLogOutput, error) {
-	id, err := s.fileID(ctx, in.File)
+	ref, err := s.logRef(ctx, in.File, in.FileAliases, in.Namespace, in.Name)
+	if err != nil {
+		return requestLogOutput{}, err
+	}
+	id, err := s.fileID(ctx, ref)
 	if err != nil {
 		return requestLogOutput{}, err
 	}
@@ -629,7 +815,7 @@ func (s *server) requestLog(ctx context.Context, in RequestLogInput) (requestLog
 	if err != nil {
 		return requestLogOutput{}, err
 	}
-	reqs, err := s.files.ListRequests(ctx, files.RequestQuery{FileID: id, Namespace: strings.TrimSpace(in.Namespace),
+	reqs, err := s.files.ListRequests(ctx, files.RequestQuery{FileID: id, Namespace: logNamespace(in.Namespace, in.Name),
 		Search: in.Search, Since: since, Before: in.Before, Limit: in.Limit})
 	if reqs == nil {
 		reqs = []files.FileRequest{}
@@ -638,7 +824,11 @@ func (s *server) requestLog(ctx context.Context, in RequestLogInput) (requestLog
 }
 
 func (s *server) listening(ctx context.Context, in ListeningInput) (listeningOutput, error) {
-	id, err := s.fileID(ctx, in.File)
+	ref, err := s.logRef(ctx, in.File, in.FileAliases, in.Namespace, in.Name)
+	if err != nil {
+		return listeningOutput{}, err
+	}
+	id, err := s.fileID(ctx, ref)
 	if err != nil {
 		return listeningOutput{}, err
 	}
@@ -646,7 +836,7 @@ func (s *server) listening(ctx context.Context, in ListeningInput) (listeningOut
 	if err != nil {
 		return listeningOutput{}, err
 	}
-	list, err := s.files.Listening(ctx, files.ListeningQuery{FileID: id, Namespace: strings.TrimSpace(in.Namespace),
+	list, err := s.files.Listening(ctx, files.ListeningQuery{FileID: id, Namespace: logNamespace(in.Namespace, in.Name),
 		Since: since, Buckets: in.Buckets})
 	if list == nil {
 		list = []files.FileListening{}
@@ -658,7 +848,7 @@ func (s *server) purge(ctx context.Context, in PurgeInput) (okOutput, error) {
 	if !in.Confirm {
 		return okOutput{}, errors.New("purge_file is irreversible; call again with confirm=true (or use delete_file, which can be undone)")
 	}
-	f, err := s.files.Resolve(ctx, in.File)
+	f, err := s.resolve(ctx, in.File, in.FileAliases, in.NameAlias)
 	if err != nil {
 		return okOutput{}, err
 	}
@@ -684,7 +874,7 @@ func (s *server) setExpiry(ctx context.Context, in SetExpiryInput) (files.File, 
 	if err != nil {
 		return files.File{}, err
 	}
-	f, err := s.files.Resolve(ctx, in.File)
+	f, err := s.resolve(ctx, in.File, in.FileAliases, in.NameAlias)
 	if err != nil {
 		return files.File{}, err
 	}

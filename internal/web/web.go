@@ -308,6 +308,9 @@ func (h *Handler) send(w http.ResponseWriter, r *http.Request, f files.File, ver
 	default:
 		header.Set("Cache-Control", "public, max-age=60, must-revalidate")
 	}
+	// The bytes must match the stored SHA-256: proxies may not rewrite them
+	// (Cloudflare Web Analytics injects a script into HTML otherwise).
+	header.Set("Cache-Control", header.Get("Cache-Control")+", no-transform")
 	http.ServeContent(w, r, "", v.CreatedAt, obj)
 }
 

@@ -53,7 +53,10 @@ var uploadKeyPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 func partKey(uploadKey string, n int) string { return fmt.Sprintf("uploads/%s/%05d", uploadKey, n) }
 
 // PutPart stores part n (1-based) of the chunked upload uploadKey (32 hex
-// characters) and returns its size. Re-sending a part replaces it.
+// characters) and returns its size. Re-sending a part replaces it. The parts
+// of one upload may not add up to more than the per-file cap, so a grant
+// cannot park more than one file's worth of bytes; a part that would go over
+// is refused with ErrTooLarge and not kept.
 func (s *Service) PutPart(ctx context.Context, uploadKey string, n int, body io.Reader, size int64) (int64, error) {
 	if !uploadKeyPattern.MatchString(uploadKey) {
 		return 0, fmt.Errorf("%w: bad upload key", ErrInvalid)
@@ -61,18 +64,75 @@ func (s *Service) PutPart(ctx context.Context, uploadKey string, n int, body io.
 	if n < 1 || n > maxParts {
 		return 0, fmt.Errorf("%w: part must be between 1 and %d", ErrInvalid, maxParts)
 	}
-	if s.maxBytes > 0 && size > s.maxBytes {
-		return 0, ErrTooLarge
+	key := partKey(uploadKey, n)
+	limit := s.maxBytes
+	if s.maxBytes > 0 {
+		if size > s.maxBytes {
+			return 0, s.partsTooLarge()
+		}
+		others, err := s.partsSize(ctx, uploadKey, key)
+		if err != nil {
+			return 0, err
+		}
+		if limit = s.maxBytes - others; limit <= 0 || size > limit {
+			return 0, s.partsTooLarge()
+		}
 	}
-	counter := &countingReader{r: body, limit: s.maxBytes}
-	if err := s.blobs.Put(ctx, partKey(uploadKey, n), counter, size, "application/octet-stream"); err != nil || counter.exceeded {
-		_ = s.blobs.Delete(context.WithoutCancel(ctx), partKey(uploadKey, n))
+	counter := &countingReader{r: body, limit: limit}
+	if err := s.blobs.Put(ctx, key, counter, size, "application/octet-stream"); err != nil || counter.exceeded {
+		_ = s.blobs.Delete(context.WithoutCancel(ctx), key)
 		if counter.exceeded {
-			return 0, ErrTooLarge
+			return 0, s.partsTooLarge()
 		}
 		return 0, fmt.Errorf("store part: %w", err)
 	}
+	if s.maxBytes > 0 {
+		// Parts sent in parallel each passed the check above. Whichever
+		// finishes last sees all of them stored, so no set of kept parts can
+		// add up to more than the cap.
+		total, err := s.partsSize(context.WithoutCancel(ctx), uploadKey, "")
+		if err != nil || total > s.maxBytes {
+			_ = s.blobs.Delete(context.WithoutCancel(ctx), key)
+			if err != nil {
+				return 0, err
+			}
+			return 0, s.partsTooLarge()
+		}
+	}
 	return counter.n, nil
+}
+
+// partsSize sums the stored parts of uploadKey, leaving out the object
+// except (the part being re-sent).
+func (s *Service) partsSize(ctx context.Context, uploadKey, except string) (int64, error) {
+	objects, err := s.blobs.List(ctx, "uploads/"+uploadKey+"/")
+	if err != nil {
+		return 0, fmt.Errorf("list parts: %w", err)
+	}
+	var total int64
+	for _, obj := range objects {
+		if obj.Key != except {
+			total += obj.Size
+		}
+	}
+	return total, nil
+}
+
+func (s *Service) partsTooLarge() error {
+	return fmt.Errorf("%w: the parts add up to more than the per-file cap of %s", ErrTooLarge, formatBytes(s.maxBytes))
+}
+
+// formatBytes writes a size in the largest binary unit that divides it.
+func formatBytes(n int64) string {
+	for _, unit := range []struct {
+		size int64
+		name string
+	}{{1 << 40, "TiB"}, {1 << 30, "GiB"}, {1 << 20, "MiB"}, {1 << 10, "KiB"}} {
+		if n >= unit.size && n%unit.size == 0 {
+			return fmt.Sprintf("%d %s", n/unit.size, unit.name)
+		}
+	}
+	return fmt.Sprintf("%d bytes", n)
 }
 
 // CompleteParts opens parts 1..parts of uploadKey as one stream and passes it

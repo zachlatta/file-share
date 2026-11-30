@@ -833,3 +833,83 @@ func TestExpiryStartsRetentionAtPurge(t *testing.T) {
 		t.Fatalf("purge after retention: %v", err)
 	}
 }
+
+// One grant must not store more than the per-file cap in parts: the parts'
+// running total is checked as each part arrives, not only at completion.
+func TestChunkedUploadTotalIsCapped(t *testing.T) {
+	h := newHarness(t) // MaxBytes 1 MiB
+	ctx := context.Background()
+	const key = "fedcba9876543210fedcba9876543210"
+	stored := func() map[string]bool {
+		have := map[string]bool{}
+		for _, k := range h.blobs.Keys() {
+			have[k] = true
+		}
+		return have
+	}
+	put := func(n, size int, known bool) (int64, error) {
+		declared := int64(-1)
+		if known {
+			declared = int64(size)
+		}
+		return h.svc.PutPart(ctx, key, n, strings.NewReader(strings.Repeat("x", size)), declared)
+	}
+	if _, err := put(1, 600<<10, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, known := range []bool{false, true} {
+		_, err := put(2, 500<<10, known)
+		if !errors.Is(err, ErrTooLarge) || !strings.Contains(err.Error(), "1 MiB") {
+			t.Fatalf("over the cap (size known %v): %v", known, err)
+		}
+		if stored()[partKey(key, 2)] {
+			t.Fatalf("refused part was stored (size known %v)", known)
+		}
+	}
+	// Re-sending a part counts only its new size.
+	if _, err := put(1, 100<<10, false); err != nil {
+		t.Fatalf("smaller re-send: %v", err)
+	}
+	if _, err := put(2, 500<<10, false); err != nil {
+		t.Fatalf("under the cap after re-send: %v", err)
+	}
+	if _, err := put(2, 924<<10, true); err != nil {
+		t.Fatalf("exactly the cap: %v", err)
+	}
+	if _, err := put(3, 1, false); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("one byte over: %v", err)
+	}
+	f, err := h.svc.CompleteParts(ctx, key, 2, func(ctx context.Context, r io.Reader) (File, error) {
+		return h.svc.Upload(ctx, UploadInput{Name: "joined.bin", Body: r, Size: -1})
+	})
+	if err != nil || f.Size != 1<<20 {
+		t.Fatalf("complete at the cap: %+v %v", f, err)
+	}
+}
+
+// Parts sent in parallel cannot together slip past the cap.
+func TestChunkedUploadCapHoldsForParallelParts(t *testing.T) {
+	h := newHarness(t) // MaxBytes 1 MiB
+	ctx := context.Background()
+	const key = "00112233445566778899aabbccddeeff"
+	var wg sync.WaitGroup
+	for n := 1; n <= 4; n++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = h.svc.PutPart(ctx, key, n, strings.NewReader(strings.Repeat("x", 400<<10)), -1)
+		}()
+	}
+	wg.Wait()
+	objects, err := h.blobs.List(ctx, "uploads/"+key+"/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var total int64
+	for _, obj := range objects {
+		total += obj.Size
+	}
+	if total > 1<<20 {
+		t.Fatalf("parallel parts stored %d bytes, over the 1 MiB cap", total)
+	}
+}

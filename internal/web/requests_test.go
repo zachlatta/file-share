@@ -20,7 +20,7 @@ func TestServedRequestsAreLogged(t *testing.T) {
 		t.Fatalf("range = %d %d", rec.Code, rec.Body.Len())
 	}
 	// Audio and video skip the shared cache, so every range reaches the log.
-	if cc := rec.Header().Get("Cache-Control"); cc != "private, no-cache" {
+	if cc := rec.Header().Get("Cache-Control"); cc != "private, no-cache, no-transform" {
 		t.Fatalf("audio Cache-Control = %q", cc)
 	}
 	e.do(visitor(http.MethodGet, urlPath(audio), ""))

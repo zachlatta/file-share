@@ -135,6 +135,7 @@ var migrations = []string{
 	migrated_at timestamptz NOT NULL,
 	cleaned_at timestamptz
  );`,
+	`ALTER TABLE upload_links ADD COLUMN content_type text NOT NULL DEFAULT '';`,
 }
 
 func migrate(ctx context.Context, pool *pgxpool.Pool) error {

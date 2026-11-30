@@ -401,3 +401,52 @@ func TestMCPAcceptsStaticBearer(t *testing.T) {
 		}
 	}
 }
+
+// The authorize page takes the secret token, and uploaded HTML runs on this
+// origin unsandboxed. It gets a strict CSP, but no COOP: MCP connector
+// clients open it in a popup and need window.opener. Chrome applies
+// form-action to the redirect after the form posts, so the registered
+// redirect's origin is allowed too, and nothing else.
+func TestAuthorizePageCSP(t *testing.T) {
+	_, mux, _ := newTestService(t)
+	for _, c := range []struct{ registered, presented, origin string }{
+		{"https://claude.ai/api/mcp/auth_callback", "https://claude.ai/api/mcp/auth_callback", "https://claude.ai"},
+		{"http://127.0.0.1:33418/callback", "http://127.0.0.1:50000/callback", "http://127.0.0.1:50000"},
+	} {
+		clientID := register(t, mux, c.registered)
+		get := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+authorizeValues(clientID, c.presented).Encode(), nil)
+		wrong := authorizeValues(clientID, c.presented)
+		wrong.Set("secret_token", "nope")
+		wrong.Set("client_name", "claude")
+		for name, req := range map[string]*http.Request{"page": get, "wrong secret": form(http.MethodPost, "/oauth/authorize", wrong)} {
+			rec := do(t, mux, req)
+			if !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/html") {
+				t.Fatalf("%s: not a page: %d %s", name, rec.Code, rec.Body)
+			}
+			if coop, ok := rec.Header()["Cross-Origin-Opener-Policy"]; ok {
+				t.Errorf("%s: authorize page must keep its opener, got COOP %q", name, coop)
+			}
+			csp := rec.Header().Get("Content-Security-Policy")
+			for _, want := range []string{"default-src 'none'", "script-src 'none'", "frame-ancestors 'none'", "base-uri 'none'",
+				"form-action 'self' " + c.origin + ";", "style-src 'sha256-"} {
+				if !strings.Contains(csp+";", want) {
+					t.Errorf("%s: CSP %q lacks %q", name, csp, want)
+				}
+			}
+			for _, bad := range []string{"unsafe-inline", "unsafe-eval", "*"} {
+				if strings.Contains(csp, bad) {
+					t.Errorf("%s: CSP %q allows %q", name, csp, bad)
+				}
+			}
+			body := rec.Body.String()
+			start, end := strings.Index(body, "<style>"), strings.Index(body, "</style>")
+			sum := sha256.Sum256([]byte(body[start+len("<style>") : end]))
+			if hash := "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"; !strings.Contains(csp, "style-src "+hash) {
+				t.Errorf("%s: CSP %q does not allow the page's style %s", name, csp, hash)
+			}
+			if strings.Contains(body, "<script") {
+				t.Errorf("%s: page has a script the CSP blocks", name)
+			}
+		}
+	}
+}

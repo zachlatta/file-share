@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -35,8 +37,11 @@ type UploadLinkInput struct {
 	ExpectedVersion int
 	Password        string
 	AllowedEmails   []string
-	Client          string
-	ExpiresAt       time.Time
+	// ContentType, if set, is the stored type of the uploaded file, whatever
+	// the upload request says. Empty detects it from the name and bytes.
+	ContentType string
+	Client      string
+	ExpiresAt   time.Time
 }
 
 type UploadLink struct {
@@ -63,6 +68,10 @@ func (s *Service) CreateUploadLink(ctx context.Context, in UploadLinkInput) (Upl
 		return UploadLink{}, fmt.Errorf("%w: upload link needs an expiry", ErrInvalid)
 	}
 	link := UploadLink{ID: uuid.NewString(), ExpiresAt: in.ExpiresAt.UTC().Truncate(time.Microsecond)}
+	contentType, err := cleanContentType(in.ContentType)
+	if err != nil {
+		return UploadLink{}, err
+	}
 	var hash string
 	var emails []string
 	if in.FileID != "" {
@@ -91,7 +100,8 @@ func (s *Service) CreateUploadLink(ctx context.Context, in UploadLinkInput) (Upl
 			}
 			link.Name = name
 		}
-		ns, err := s.existingNamespace(ctx, in.Namespace)
+		var ns string
+		ns, err = s.existingNamespace(ctx, in.Namespace)
 		if err != nil {
 			return UploadLink{}, err
 		}
@@ -116,9 +126,9 @@ func (s *Service) CreateUploadLink(ctx context.Context, in UploadLinkInput) (Upl
 			link.URL = s.URLFor(link.Namespace, link.Name)
 		}
 	}
-	_, err := s.db.Exec(ctx, `INSERT INTO upload_links (id, namespace, name, file_id, password_hash, allowed_emails, client, created_at, expires_at, expected_version, file_expires_at)
-		VALUES ($1, NULLIF($2, '')::uuid, $3, NULLIF($4, '')::uuid, NULLIF($5, ''), $6, $7, $8, $9, $10, $11)`,
-		link.ID, link.Namespace, link.Name, link.FileID, hash, append([]string{}, emails...), in.Client, s.nowUTC(), link.ExpiresAt, in.ExpectedVersion, in.FileExpiresAt)
+	_, err = s.db.Exec(ctx, `INSERT INTO upload_links (id, namespace, name, file_id, password_hash, allowed_emails, client, created_at, expires_at, expected_version, file_expires_at, content_type)
+		VALUES ($1, NULLIF($2, '')::uuid, $3, NULLIF($4, '')::uuid, NULLIF($5, ''), $6, $7, $8, $9, $10, $11, $12)`,
+		link.ID, link.Namespace, link.Name, link.FileID, hash, append([]string{}, emails...), in.Client, s.nowUTC(), link.ExpiresAt, in.ExpectedVersion, in.FileExpiresAt, contentType)
 	if err != nil {
 		return UploadLink{}, err
 	}
@@ -219,14 +229,14 @@ func (s *Service) UploadWithLink(ctx context.Context, id string, in LinkUpload) 
 	if err != nil {
 		return File{}, err
 	}
-	var ns, name, fileID, hash, client string
+	var ns, name, fileID, hash, client, contentType string
 	var emails []string
 	var expected int
 	var fileExpiresAt *time.Time
 	err = s.db.QueryRow(ctx, `UPDATE upload_links SET used_at = $2
 		WHERE id = $1 AND result_file_id IS NULL AND (used_at IS NULL OR used_at <= $3) AND (expires_at > $2 OR $4)
-		RETURNING COALESCE(namespace::text, ''), name, COALESCE(file_id::text, ''), COALESCE(password_hash, ''), allowed_emails, client, expected_version, file_expires_at`,
-		id, now, staleCutoff, active).Scan(&ns, &name, &fileID, &hash, &emails, &client, &expected, &fileExpiresAt)
+		RETURNING COALESCE(namespace::text, ''), name, COALESCE(file_id::text, ''), COALESCE(password_hash, ''), allowed_emails, client, expected_version, file_expires_at, content_type`,
+		id, now, staleCutoff, active).Scan(&ns, &name, &fileID, &hash, &emails, &client, &expected, &fileExpiresAt, &contentType)
 	if errors.Is(err, pgx.ErrNoRows) {
 		_, err = s.UploadLink(ctx, id)
 		if err == nil {
@@ -239,6 +249,9 @@ func (s *Service) UploadWithLink(ctx context.Context, id string, in LinkUpload) 
 	}
 	if client == "" {
 		client = "upload-url"
+	}
+	if contentType != "" {
+		in.ContentType = contentType
 	}
 	var f File
 	if fileID != "" {
@@ -259,6 +272,23 @@ func (s *Service) UploadWithLink(ctx context.Context, id string, in LinkUpload) 
 		return File{}, err
 	}
 	return f, nil
+}
+
+// cleanContentType validates an optional MIME type and returns it in
+// canonical form (lower-case type, formatted parameters), or "" if unset.
+func cleanContentType(value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", nil
+	}
+	mediaType, params, err := mime.ParseMediaType(value)
+	if err == nil && !strings.Contains(mediaType, "/") {
+		err = errors.New("type/subtype is required")
+	}
+	if err != nil {
+		return "", fmt.Errorf("%w: content_type %q is not a MIME type: %v", ErrInvalid, value, err)
+	}
+	return mime.FormatMediaType(mediaType, params), nil
 }
 
 // LinkPartKey returns the parts folder name for an upload link.

@@ -200,10 +200,22 @@ func (s *Service) authorizePage(w http.ResponseWriter, r *http.Request) {
 	renderAuthorize(w, http.StatusOK, authorizeData{Fields: q})
 }
 
+// renderAuthorize shows the page that takes the secret token. Callers have
+// validated the redirect_uri in data.Fields. Uploaded HTML runs on this origin
+// unsandboxed, so the page allows no script, framing or <base>, and its form
+// may only post here and follow the redirect to the client. It sets no COOP:
+// MCP connector clients open it in a popup and need window.opener.
 func renderAuthorize(w http.ResponseWriter, status int, data authorizeData) {
+	formAction := "'self'"
+	if origin := redirectOrigin(data.Fields.Get("redirect_uri")); origin != "" {
+		formAction += " " + origin
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'none'; style-src "+authorizeStyleHash+
+		"; form-action "+formAction+"; frame-ancestors 'none'; base-uri 'none'")
 	w.WriteHeader(status)
 	_ = authorizeTemplate.Execute(w, data)
 }
@@ -644,9 +656,32 @@ func oauthError(w http.ResponseWriter, status int, code, description string) {
 	writeJSON(w, status, map[string]string{"error": code, "error_description": description})
 }
 
+// redirectOrigin is the CSP source for a validated redirect URI's origin, or
+// "" if it cannot be expressed safely.
+func redirectOrigin(redirectURI string) string {
+	u, err := url.Parse(redirectURI)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return ""
+	}
+	for _, r := range u.Host {
+		ok := r == '.' || r == '-' || r == ':' || r == '[' || r == ']' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9'
+		if !ok {
+			return ""
+		}
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+const authorizeCSS = `body{font-family:system-ui,-apple-system,sans-serif;max-width:34rem;margin:12vh auto;padding:0 1rem;color:#172026}input{display:block;width:100%;box-sizing:border-box;margin:.4rem 0 1rem;padding:.7rem;font:inherit;border:1px solid #b8c1cc;border-radius:6px}input.masked{-webkit-text-security:disc;text-security:disc}button{padding:.7rem 1rem;font:inherit;border:0;border-radius:6px;background:#172026;color:#fff;cursor:pointer}.error{color:#a00}.hint{font-size:.9rem;color:#5a6b78}`
+
+var authorizeStyleHash = func() string {
+	sum := sha256.Sum256([]byte(authorizeCSS))
+	return "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
+}()
+
 var authorizeTemplate = template.Must(template.New("authorize").Parse(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Authorize file-share</title>
-<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:34rem;margin:12vh auto;padding:0 1rem;color:#172026}input{display:block;width:100%;box-sizing:border-box;margin:.4rem 0 1rem;padding:.7rem;font:inherit;border:1px solid #b8c1cc;border-radius:6px}input.masked{-webkit-text-security:disc;text-security:disc}button{padding:.7rem 1rem;font:inherit;border:0;border-radius:6px;background:#172026;color:#fff;cursor:pointer}.error{color:#a00}.hint{font-size:.9rem;color:#5a6b78}</style></head>
+<style>` + authorizeCSS + `</style></head>
 <body><h1>Authorize file-share</h1>
 <p>This gives the connecting app full control of your files: upload, replace, delete, restore and set passwords.</p>
 {{with .Error}}<p class="error">{{.}}</p>{{end}}
