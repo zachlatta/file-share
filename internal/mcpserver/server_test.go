@@ -734,7 +734,7 @@ func TestUploadGrantVerify(t *testing.T) {
 	}
 	for _, args := range []map[string]any{
 		{"name": "secret.txt", "password": "pw"},
-		{"name": "team.txt", "allowed_emails": []string{"@hackclub.com"}},
+		{"name": "team.txt", "allowed_emails": []string{"@example.com"}},
 	} {
 		ok(t, call(t, s, "create_upload_url", args), &up)
 		if up.Verify.ExpectedStatus != 401 || !strings.Contains(up.Verify.Command, "'"+up.URL+"'") || strings.Contains(up.Verify.Command, "sha256") {
