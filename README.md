@@ -64,7 +64,7 @@ https://files.zachlatta.com/<namespace-uuid>/<name>
   60 seconds, then `201 Created` (or `200 OK` when replacing) with the file JSON once done. The
   tool returns a ready-made `curl_chunked` script (requires curl, split and jq) with retries and completion polling.
   Rerun it after interruption: it queries `GET <upload_url>?status` and skips stored parts
-  whose sizes match. Status returns `{parts:[{n,size}],state:"pending|assembling|done",file?:...}`
+  whose sizes match. Status returns `{parts:[{n,size}],state:"pending|assembling|done",file?:...,verify?:...}`
   without consuming the link; completed links return the resulting file until hourly cleanup
   removes them, only after the start deadline and at least 24 hours after the upload
   was claimed for completion. Use the same local
@@ -103,10 +103,17 @@ an existing one. An empty request body does the same on the HTTP API.
    (20 MiB) or `curl_chunked` above that threshold. Both use the same per-file limit.
    Keep the grant and the commands that contain it private.
 3. Use the upload response's `url`, `sha256`, `version`, `content_type`, and access settings
-   to verify the result. Compare the checksum with your local bytes and check the file URL
-   anonymously. Expect `200` for a public file (`206` with a valid range request) or `401`
-   for a restricted file. Use a small range for large public files. The grant's `url` is the
-   planned file URL, so wait for upload completion before sharing it.
+   to verify the result. Compare the checksum with your local bytes, then run the response's
+   `verify.command`: a one-line curl that fetches the file URL anonymously and prints the
+   status and content type, plus the body's SHA-256 for a public file up to 25 MiB. It
+   should print `verify.expected_status`: `200` for a public file, `206` for the first-KiB
+   range GET it uses on a larger public file, or `401` for a file with a password or
+   `allowed_emails`. The grant carries `verify` too (its `command` is empty until the name is
+   known), and so does `GET <upload_url>?status` once done. The grant's `url` is the planned
+   file URL, so wait for upload completion before sharing it.
+4. Fetch file and `create_download_url` links with curl, or set a User-Agent. Cloudflare
+   answers HTTP 403 to Python's default `Python-urllib` agent before the request reaches the
+   service.
 
 For a local replacement, run `get_file` before editing and pass `file` and the version you
 built on as `expected_version` to `create_upload_url`. The replacement keeps the URL and
@@ -193,12 +200,14 @@ instead of this API, so they never need the secret.
 
 - `GET /<ns>/<name>` serves the current version with range requests, ETags and
   `Content-Disposition: inline`. Add `?download` to get an attachment instead.
-- Every response carrying a file's bytes (including `206` and `304`, signed download URLs and
-  the API) has `no-transform` in `Cache-Control`, so a proxy may not alter them. Cloudflare Web
-  Analytics otherwise injects its beacon into HTML, and the bytes no longer match the stored
-  SHA-256. Pages the service renders (Markdown, password and sign-in pages) do not carry it.
+- Every response has `no-transform` in `Cache-Control`, added to whatever the handler set by
+  one wrapper around the whole server. A proxy may then not alter it: Cloudflare Web Analytics
+  otherwise injects its beacon into HTML, so served bytes (including `206` and `304`, signed
+  download URLs and the API) would no longer match the stored SHA-256, and a third-party script
+  would sit in the pages that take passwords, Hack Club sign-ins, the admin token and the OAuth
+  secret token.
 - `GET /<ns>/` serves `index.html` if the namespace has one.
-- A file miss returns `404` with `Cache-Control: no-store` so caches that honor origin headers
+- A file miss returns `404` with `Cache-Control: no-store, no-transform` so caches that honor origin headers
   can pick up a subsequent upload or restore at the same URL.
 - **Markdown opens as a readable page in a browser, and stays a file everywhere else.** A file
   stored as `text/markdown`, or as `text/plain` with a `.md`/`.markdown` name, is rendered like a
@@ -211,7 +220,7 @@ instead of this API, so they never need the secret.
   `fetch()`, iframes and range requests get the exact stored bytes and Content-Type as before.
   The page header has **Raw** (`?raw=1`, the bytes inline) and **Download** (`?download=1`)
   links; if the page was opened with `?password=`, the links carry it over. Both forms send
-  `Vary: Accept, Sec-Fetch-Dest`; the page is `Cache-Control: private, no-store` and the bytes
+  `Vary: Accept, Sec-Fetch-Dest`; the page is `Cache-Control: private, no-store, no-transform` and the bytes
   `private, no-cache, no-transform`, so no shared cache (Cloudflare ignores `Vary`) mixes them, and Markdown
   is not cached at the edge. Each page view reads the file and renders it again.
   The stored charset is honoured (for example `iso-8859-1`, `windows-1252`); no charset means

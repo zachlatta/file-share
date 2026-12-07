@@ -296,6 +296,9 @@ func TestSignedURLsAndSourceURL(t *testing.T) {
 	if up.URL != "" || up.Namespace == "" {
 		t.Fatalf("nameless upload url = %+v", up)
 	}
+	if up.Verify.ExpectedStatus != 200 || up.Verify.Command != "" {
+		t.Fatalf("nameless grant verify = %+v", up.Verify)
+	}
 	var f files.File
 	ok(t, call(t, s, "upload_file", map[string]any{"name": "a.txt", "content_text": "a"}), &f)
 	var down downloadURLOutput
@@ -715,6 +718,50 @@ func TestNamespaceNameUsesTheFileLookup(t *testing.T) {
 			if name == "locked.txt" && tool == "get_file" && !strings.Contains(text(byName), restricted.ID) {
 				t.Errorf("namespace+name did not find the same file: %s", text(byName))
 			}
+		}
+	}
+}
+
+// The grant tells the agent how to check the uploaded file anonymously with
+// curl: Cloudflare answers Python's default User-Agent with 403.
+func TestUploadGrantVerify(t *testing.T) {
+	s := connect(t)
+	var up uploadURLOutput
+	ok(t, call(t, s, "create_upload_url", map[string]any{"name": "notes.txt"}), &up)
+	if up.Verify.ExpectedStatus != 200 || !strings.HasPrefix(up.Verify.Command, "curl ") ||
+		!strings.Contains(up.Verify.Command, "'"+up.URL+"'") || !strings.Contains(up.Verify.Command, "sha256sum") {
+		t.Fatalf("public grant verify = %+v", up.Verify)
+	}
+	for _, args := range []map[string]any{
+		{"name": "secret.txt", "password": "pw"},
+		{"name": "team.txt", "allowed_emails": []string{"@hackclub.com"}},
+	} {
+		ok(t, call(t, s, "create_upload_url", args), &up)
+		if up.Verify.ExpectedStatus != 401 || !strings.Contains(up.Verify.Command, "'"+up.URL+"'") || strings.Contains(up.Verify.Command, "sha256") {
+			t.Fatalf("restricted grant %v verify = %+v", args, up.Verify)
+		}
+	}
+	// A replacement keeps the file's access settings, so it keeps its status.
+	var f files.File
+	ok(t, call(t, s, "upload_file", map[string]any{"name": "locked.txt", "content_text": "v1", "password": "pw"}), &f)
+	ok(t, call(t, s, "create_upload_url", map[string]any{"file": f.ID, "expected_version": 1}), &up)
+	if up.Verify.ExpectedStatus != 401 || !strings.Contains(up.Verify.Command, "'"+f.URL+"'") {
+		t.Fatalf("restricted replacement verify = %+v (url %s)", up.Verify, f.URL)
+	}
+}
+
+func TestToolsTellAgentsToFetchWithCurl(t *testing.T) {
+	s := connect(t)
+	if !strings.Contains(s.InitializeResult().Instructions, "Python-urllib") {
+		t.Errorf("instructions do not warn about Python-urllib: %s", s.InitializeResult().Instructions)
+	}
+	tools, err := s.ListTools(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range tools.Tools {
+		if tool.Name == "create_download_url" && !strings.Contains(tool.Description, "Python-urllib") {
+			t.Errorf("create_download_url description: %s", tool.Description)
 		}
 	}
 }

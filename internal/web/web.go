@@ -308,9 +308,6 @@ func (h *Handler) send(w http.ResponseWriter, r *http.Request, f files.File, ver
 	default:
 		header.Set("Cache-Control", "public, max-age=60, must-revalidate")
 	}
-	// The bytes must match the stored SHA-256: proxies may not rewrite them
-	// (Cloudflare Web Analytics injects a script into HTML otherwise).
-	header.Set("Cache-Control", header.Get("Cache-Control")+", no-transform")
 	http.ServeContent(w, r, "", v.CreatedAt, obj)
 }
 
@@ -721,7 +718,7 @@ func (h *Handler) signedUpload(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusOK
 		}
 		if done != nil {
-			respond(w, status, *done, nil)
+			respond(w, status, uploaded(*done), nil)
 			return
 		}
 		f, err := h.files.CompleteParts(r.Context(), uploadKey, parts, func(ctx context.Context, body io.Reader) (files.File, error) {
@@ -731,7 +728,7 @@ func (h *Handler) signedUpload(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusAccepted, map[string]string{"status": "assembling"})
 			return
 		}
-		respond(w, status, f, err)
+		respond(w, status, uploaded(f), err)
 		return
 	}
 	link, err := h.files.UploadLink(r.Context(), linkID)
@@ -763,8 +760,17 @@ func (h *Handler) signedUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		return h.files.UploadWithLink(r.Context(), linkID, files.LinkUpload{Name: u.name, ContentType: u.contentType, Body: u.body, Size: u.size})
 	})
-	respond(w, status, f, err)
+	respond(w, status, uploaded(f), err)
 }
+
+// uploadResult is the file JSON an upload link returns, plus a ready
+// anonymous check of the file's URL.
+type uploadResult struct {
+	files.File
+	Verify files.Verify `json:"verify"`
+}
+
+func uploaded(f files.File) uploadResult { return uploadResult{File: f, Verify: files.VerifyFile(f)} }
 
 func respond(w http.ResponseWriter, status int, v any, err error) {
 	if err != nil {

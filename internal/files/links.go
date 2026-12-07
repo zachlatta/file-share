@@ -318,6 +318,8 @@ type UploadStatus struct {
 	Parts []UploadPart `json:"parts"`
 	State string       `json:"state"`
 	File  *File        `json:"file,omitempty"`
+	// Verify checks the finished file's URL; set with File.
+	Verify *Verify `json:"verify,omitempty"`
 }
 
 // UploadLinkStatus is non-consuming and requires the same grant as completion.
@@ -332,7 +334,8 @@ func (s *Service) UploadLinkStatus(ctx context.Context, id string) (UploadStatus
 	}
 	status := UploadStatus{Parts: []UploadPart{}, State: "pending", File: f}
 	if f != nil {
-		status.State = "done"
+		v := VerifyFile(*f)
+		status.State, status.Verify = "done", &v
 		return status, nil
 	}
 	if s.hasCompleting(key) {

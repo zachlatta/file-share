@@ -395,6 +395,9 @@ type uploadURLOutput struct {
 	MaxSingleRequestBytes int    `json:"max_single_request_bytes"`
 	MaxUploadBytes        int64  `json:"max_upload_bytes"`
 	CurlChunked           string `json:"curl_chunked"`
+	// Verify checks the file's URL anonymously once uploaded. Its command is
+	// empty until the name is known; the upload's response then carries one.
+	Verify files.Verify `json:"verify"`
 }
 
 type downloadURLOutput struct {
@@ -419,7 +422,8 @@ func New(cfg Config) *mcp.Server {
 			"A password is the alternative for people without a Hack Club account; if a file has both, either one opens it. "+
 			"For local files, start with create_upload_url and pass local_path. Set access on the grant, then run its curl or curl_chunked command without API credentials. Check get_stats.max_upload_bytes before packaging large files. "+
 			"Use upload_file for small inline content (content_text or content_base64) or a public source_url. "+
-			"After upload, verify the returned sha256 against your local bytes and check anonymous GET on the returned file URL (200 for public files, 401 for restricted files). Use a small range GET for large public files. "+
+			"After upload, verify the returned sha256 against your local bytes and run the returned verify.command, a curl that checks anonymous GET on the file URL and prints expected_status (200 for public files, 206 for its range GET of a public file over 25 MiB, 401 for restricted files). "+
+			"Fetch file and download URLs with curl, or set a User-Agent: Cloudflare answers HTTP 403 to Python's default Python-urllib agent. "+
 			"Replacing a file keeps its URL and adds a version; if another agent may also edit it, pass expected_version (the version you read) so a concurrent edit is refused instead of overwritten. Deleted files and replaced versions are kept for %d days, "+
 			"during which restore_file and rollback_file can bring them back; after that they are purged. "+
 			"Files are referenced by ID, URL, or namespace/name.", cfg.Files.BaseURL(), cfg.Files.BaseURL(), days),
@@ -436,13 +440,14 @@ func New(cfg Config) *mcp.Server {
 		"Start a local upload by passing local_path and choosing access with allowed_emails or password. Omitting both allows anyone with the link to open the file. "+
 			"Set name and namespace here for a new file. For a replacement, use file and expected_version from get_file. The replacement keeps the name and access settings. "+
 			"Run curl up to max_single_request_bytes, or curl_chunked above that threshold. Both modes are subject to max_upload_bytes (0 means unlimited). "+
-			"The grant's url is the planned file URL. Verify delivery using the file metadata returned by the upload. Keep upload_url and both commands private. "+
+			"The grant's url is the planned file URL. Verify delivery with the file metadata returned by the upload: compare its sha256 and run its verify.command, which prints verify.expected_status. Keep upload_url and both commands private. "+
 			"After interruption or HTTP 410, GET <upload_url>?status. In state done, compare the returned file's sha256 with your local file. "+
 			"Rerun curl_chunked with the same bytes to resume. It skips stored parts of matching size, then polls completion through HTTP 202 to 201 or 200. "+
 			"The grant expires when its start deadline passes, or 24 hours after the latest part if that is later. Completed status remains available until cleanup.", additive, s.uploadURL)
 	add(srv, "replace_file", "Replace small inline content or fetch a public URL as a new version, keeping the file's URL and access settings. Use create_upload_url with file and expected_version when replacing from disk. Give exactly one of content_text, content_base64 or source_url.", fetching, s.replace)
 	mcp.AddTool(srv, &mcp.Tool{Name: "read_file", Description: "Read a file's content (current or an older version). Text comes back as text, other files as base64; images are also returned as images.", Annotations: readOnly}, s.read)
-	add(srv, "create_download_url", "Get a short-lived private URL for the exact bytes of a version of a file. It works even for restricted (password or email) or deleted files.", readOnly, s.downloadURL)
+	add(srv, "create_download_url", "Get a short-lived private URL for the exact bytes of a version of a file. It works even for restricted (password or email) or deleted files. "+
+		"Fetch it with curl, or set a User-Agent: Cloudflare answers HTTP 403 to Python's default Python-urllib agent.", readOnly, s.downloadURL)
 	add(srv, "get_file", "Get a file's details, including its version history.", readOnly, s.get)
 	add(srv, "list_files", "List files, most recently changed first. Set deleted=true to list deleted files that can still be restored.", readOnly, s.list)
 	add(srv, "list_versions", "List a file's retained versions, newest first, with when each will be purged.", readOnly, s.versions)
@@ -619,6 +624,7 @@ func (s *server) uploadURL(ctx context.Context, in UploadURLInput) (uploadURLOut
 		Client: client(ctx), ExpiresAt: time.Now().Add(ttl), ExpectedVersion: in.ExpectedVersion, FileExpiresAt: expiry,
 		ContentType: in.ContentType,
 	}
+	restricted := in.Password != "" || len(in.AllowedEmails) > 0
 	ref, err := s.pickRef(ctx, in.FileAliases.refs(in.File))
 	if err != nil {
 		return uploadURLOutput{}, err
@@ -629,6 +635,7 @@ func (s *server) uploadURL(ctx context.Context, in UploadURLInput) (uploadURLOut
 			return uploadURLOutput{}, err
 		}
 		link.FileID = f.ID
+		restricted = f.Restricted()
 	}
 	created, err := s.files.CreateUploadLink(ctx, link)
 	if errors.Is(err, files.ErrExists) {
@@ -651,6 +658,7 @@ func (s *server) uploadURL(ctx context.Context, in UploadURLInput) (uploadURLOut
 		MaxSingleRequestBytes: maxSingleRequestMiB << 20,
 		MaxUploadBytes:        s.files.MaxBytes(),
 		CurlChunked:           CurlChunked(u, in.LocalPath),
+		Verify:                files.VerifyFor(created.URL, restricted, -1),
 	}, nil
 }
 
@@ -662,7 +670,7 @@ func CurlChunked(uploadURL, localPath string) string {
 	if localPath != "" {
 		local = shellQuote(localPath)
 	}
-	return fmt.Sprintf(`f=%s; u='%s'; command -v jq >/dev/null || { echo 'jq is required' >&2; exit 1; }; d=$(mktemp -d) || exit 1; curl -sS --retry 5 --retry-all-errors --fail-with-body "$u?status" >"$d/status" || { rm -rf "$d"; exit 1; }; if [ "$(jq -r .state "$d/status")" = done ]; then jq .file "$d/status"; rm -rf "$d"; exit 0; fi; split -b %dm "$f" "$d/p." && n=0 && `+
+	return fmt.Sprintf(`f=%s; u='%s'; command -v jq >/dev/null || { echo 'jq is required' >&2; exit 1; }; d=$(mktemp -d) || exit 1; curl -sS --retry 5 --retry-all-errors --fail-with-body "$u?status" >"$d/status" || { rm -rf "$d"; exit 1; }; if [ "$(jq -r .state "$d/status")" = done ]; then jq '.file + {verify}' "$d/status"; rm -rf "$d"; exit 0; fi; split -b %dm "$f" "$d/p." && n=0 && `+
 		`for p in "$d"/p.*; do n=$((n+1)); size=$(wc -c <"$p"); if jq -e --argjson n "$n" --argjson size "$size" '.parts[] | select(.n == $n and .size == $size)' "$d/status" >/dev/null; then continue; fi; [ "$(jq -r .state "$d/status")" = assembling ] && continue; curl -sS --retry 5 --retry-all-errors --retry-delay 2 --fail-with-body -X PUT --upload-file "$p" "$u?part=$n" >/dev/null || { rm -rf "$d"; exit 1; }; done && `+
 		`while :; do c=$(curl -sS --retry 5 --retry-all-errors --retry-delay 2 -o "$d/out" -w '%%{http_code}' -X POST -G --data-urlencode "complete=$n" --data-urlencode "name=${f##*/}" "$u") || { rm -rf "$d"; exit 1; }; [ "$c" = 202 ] || break; sleep 2; done; `+
 		`cat "$d/out"; rm -rf "$d"; case "$c" in 200|201) ;; *) exit 1;; esac`, local, uploadURL, maxSingleRequestMiB)

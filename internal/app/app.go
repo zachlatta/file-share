@@ -76,7 +76,7 @@ func New(ctx context.Context, cfg config.Config, opts Options) (*App, error) {
 	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
 		mux.Handle(method+" /mcp", protected)
 	}
-	return &App{files: svc, handler: mux, logger: logger, cfg: cfg}, nil
+	return &App{files: svc, handler: web.NoTransform(mux), logger: logger, cfg: cfg}, nil
 }
 
 func (a *App) Handler() http.Handler { return a.handler }

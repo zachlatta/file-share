@@ -269,3 +269,31 @@ func TestChunkedUploadStatus(t *testing.T) {
 		t.Fatalf("done: %+v", status)
 	}
 }
+
+// The app's own pages say no-transform, including the OAuth page that takes
+// the secret token, so Cloudflare cannot inject its analytics beacon.
+func TestAppPagesSayNoTransform(t *testing.T) {
+	server, _ := start(t)
+	redirect := "http://127.0.0.1:9999/callback"
+	resp, err := http.Post(server.URL+"/oauth/register", "application/json", strings.NewReader(`{"client_name":"e2e","redirect_uris":["`+redirect+`"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reg struct {
+		ClientID string `json:"client_id"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&reg)
+	resp.Body.Close()
+	authorize := server.URL + "/oauth/authorize?" + url.Values{"client_id": {reg.ClientID}, "redirect_uri": {redirect}}.Encode()
+	for _, target := range []string{authorize, server.URL + "/", server.URL + "/.well-known/oauth-authorization-server"} {
+		resp, err := http.Get(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		cc := resp.Header.Get("Cache-Control")
+		if resp.StatusCode != http.StatusOK || !strings.Contains(cc, "no-transform") {
+			t.Errorf("%s: %d Cache-Control %q", target, resp.StatusCode, cc)
+		}
+	}
+}

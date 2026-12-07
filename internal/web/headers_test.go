@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/zachlatta/file-share/internal/auth"
+	"github.com/zachlatta/file-share/internal/files"
 )
 
 // Every response carrying a stored file's bytes says no-transform, so a proxy
@@ -57,22 +58,75 @@ func TestRawFileBytesAreNotTransformed(t *testing.T) {
 	}
 }
 
-// Pages the service renders itself are not stored bytes; they keep their
-// own cache headers.
-func TestRenderedPagesKeepTheirCacheHeaders(t *testing.T) {
-	e := newEnv(t)
+// Every response the service builds itself also says no-transform, so
+// Cloudflare does not inject its analytics beacon into the pages that take
+// passwords, sign-ins and the admin token. Pages keep their own directives.
+func TestEveryResponseSaysNoTransform(t *testing.T) {
+	e := newEmailEnv(t)
 	notes := e.upload(t, "notes.md", sampleMarkdown, "")
-	secret := e.upload(t, "secret.txt", "classified", "opensesame")
-	cases := map[string]*http.Request{
-		"rendered markdown": browser(urlPath(notes)),
-		"password gate":     httptest.NewRequest(http.MethodGet, urlPath(secret), nil),
-		"admin":             httptest.NewRequest(http.MethodGet, "/admin", nil),
+	pw := e.upload(t, "secret.txt", "classified", "opensesame")
+	emailOnly := e.uploadFor(t, "list.txt", "names", "", "visitor@example.com")
+	admin := func(target string) *http.Request {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.Header.Set("Authorization", "Bearer "+adminToken)
+		return req
 	}
-	for name, req := range cases {
-		rec := e.do(req)
-		if cc := rec.Header().Get("Cache-Control"); cc == "" || hasDirective(cc, "no-transform") {
-			t.Errorf("%s: Cache-Control %q", name, cc)
+	uploadStatus := e.link(t, files.UploadLinkInput{Name: "later.txt"}) + "?status"
+
+	cases := []struct {
+		name, keep string
+		req        *http.Request
+	}{
+		{"rendered markdown", "no-store", browser(urlPath(notes))},
+		{"password gate", "no-store", httptest.NewRequest(http.MethodGet, urlPath(pw), nil)},
+		{"wrong password", "no-store", visitor(http.MethodPost, urlPath(pw), "password=nope")},
+		{"sign-in gate", "no-store", httptest.NewRequest(http.MethodGet, urlPath(emailOnly), nil)},
+		{"sign-in redirect", "no-store", httptest.NewRequest(http.MethodGet, "/oauth/hackclub?next="+urlPath(emailOnly), nil)},
+		{"sign-in error", "no-store", httptest.NewRequest(http.MethodGet, "/oauth/callback?state=bogus", nil)},
+		{"bad sign-in link", "no-store", httptest.NewRequest(http.MethodGet, "/oauth/hackclub?next=https://evil.example", nil)},
+		{"admin page", "no-store", httptest.NewRequest(http.MethodGet, "/admin", nil)},
+		{"admin script", "no-store", httptest.NewRequest(http.MethodGet, "/admin/app.js", nil)},
+		{"admin styles", "no-store", httptest.NewRequest(http.MethodGet, "/admin/app.css", nil)},
+		{"admin api", "no-store", admin("/api/admin/files")},
+		{"admin api without token", "no-store", httptest.NewRequest(http.MethodGet, "/api/admin/access", nil)},
+		{"upload status", "no-store", httptest.NewRequest(http.MethodGet, uploadStatus, nil)},
+		{"missing file", "no-store", httptest.NewRequest(http.MethodGet, "/"+pw.Namespace+"/nope.txt", nil)},
+		{"home", "", httptest.NewRequest(http.MethodGet, "/", nil)},
+		{"health", "", httptest.NewRequest(http.MethodGet, "/healthz", nil)},
+		{"namespace redirect", "", httptest.NewRequest(http.MethodGet, "/"+pw.Namespace, nil)},
+		{"api", "", apiGet("/api/files")},
+	}
+	for _, c := range cases {
+		rec := e.do(c.req)
+		cc := rec.Header().Get("Cache-Control")
+		if !hasDirective(cc, "no-transform") {
+			t.Errorf("%s (%d): Cache-Control %q lacks no-transform", c.name, rec.Code, cc)
 		}
+		if c.keep != "" && !hasDirective(cc, c.keep) {
+			t.Errorf("%s: Cache-Control %q lost %s", c.name, cc, c.keep)
+		}
+		if strings.Count(cc, "no-transform") > 1 {
+			t.Errorf("%s: Cache-Control %q repeats no-transform", c.name, cc)
+		}
+	}
+}
+
+// Headers a handler sets after its first write never reach the client, so
+// no-transform goes on whether a handler calls WriteHeader or only Write.
+func TestNoTransformCoversImplicitWriteHeader(t *testing.T) {
+	h := NoTransform(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "private, no-store")
+		_, _ = w.Write([]byte("hi"))
+	}))
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	resp, err := http.Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if cc := resp.Header.Get("Cache-Control"); cc != "private, no-store, no-transform" {
+		t.Fatalf("Cache-Control %q", cc)
 	}
 }
 
@@ -80,15 +134,6 @@ func apiGet(target string) *http.Request {
 	req := httptest.NewRequest(http.MethodGet, target, nil)
 	req.Header.Set("Authorization", "Bearer curl:"+secret)
 	return req
-}
-
-func hasDirective(cacheControl, directive string) bool {
-	for _, part := range strings.Split(cacheControl, ",") {
-		if strings.EqualFold(strings.TrimSpace(part), directive) {
-			return true
-		}
-	}
-	return false
 }
 
 // The password and sign-in pages hold what a visitor types. Uploaded HTML

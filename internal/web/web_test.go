@@ -64,7 +64,7 @@ func newEnvWith(t *testing.T, hca *hcauth.Client) *env {
 	mux := http.NewServeMux()
 	h := New(Config{Files: svc, Auth: a, HCA: hca, Version: "test", AdminToken: adminToken, ClientIPHeader: "CF-Connecting-IP"})
 	h.Register(mux)
-	return &env{files: svc, auth: a, handler: mux, limiter: h.passwords}
+	return &env{files: svc, auth: a, handler: NoTransform(mux), limiter: h.passwords}
 }
 
 func (e *env) do(req *http.Request) *httptest.ResponseRecorder {
@@ -367,7 +367,7 @@ func TestSignedUploadURL(t *testing.T) {
 		t.Fatalf("reused link: %d %s", rec.Code, rec.Body)
 	}
 	if rec := e.do(httptest.NewRequest(http.MethodGet, path+"?status", nil)); rec.Code != http.StatusOK ||
-		rec.Header().Get("Cache-Control") != "private, no-store" || !strings.Contains(rec.Body.String(), f.SHA256) {
+		rec.Header().Get("Cache-Control") != "private, no-store, no-transform" || !strings.Contains(rec.Body.String(), f.SHA256) {
 		t.Fatalf("completed status: %d %s %s", rec.Code, rec.Header().Get("Cache-Control"), rec.Body)
 	}
 	// Replace link; multipart works too.
@@ -395,7 +395,7 @@ func TestFileMissIsNotCacheableBeforeUpload(t *testing.T) {
 	for _, target := range []string{path, path + "index.html"} {
 		for _, method := range []string{http.MethodGet, http.MethodHead} {
 			rec := e.do(httptest.NewRequest(method, target, nil))
-			if rec.Code != http.StatusNotFound || rec.Header().Get("Cache-Control") != "no-store" {
+			if rec.Code != http.StatusNotFound || rec.Header().Get("Cache-Control") != "no-store, no-transform" {
 				t.Errorf("%s %s: got %d, Cache-Control %q", method, target, rec.Code, rec.Header().Get("Cache-Control"))
 			}
 		}
@@ -694,8 +694,10 @@ func TestChunkedSignedUploadPolls202UntilComplete(t *testing.T) {
 		if uploadedParts.Load() != 2 {
 			t.Fatalf("resume uploaded %d parts, want 2", uploadedParts.Load())
 		}
-		if _, err := exec.Command("sh", "-c", cmdStr).CombinedOutput(); err != nil {
-			t.Fatal(err)
+		again, err := exec.Command("sh", "-c", cmdStr).CombinedOutput()
+		var resumed uploadedFile
+		if err != nil || json.Unmarshal(again, &resumed) != nil || resumed.ID == "" || resumed.Verify.ExpectedStatus != http.StatusOK {
+			t.Fatalf("rerun after done: %v\n%s", err, again)
 		}
 		if uploadedParts.Load() != 2 {
 			t.Fatal("done upload resent parts")
@@ -898,5 +900,114 @@ func TestUploadLinkContentTypeOverHTTP(t *testing.T) {
 	}
 	if rec := e.do(httptest.NewRequest(http.MethodPost, path+"?complete=1&name=big.bin", nil)); rec.Code != http.StatusCreated || stored(rec) != typ {
 		t.Fatalf("curl_chunked: %d %s", rec.Code, rec.Body)
+	}
+}
+
+type uploadedFile struct {
+	files.File
+	Verify files.Verify `json:"verify"`
+}
+
+// The file JSON an upload link returns carries a ready anonymous check: the
+// status a visitor without access gets, and a curl that prints it.
+func TestSignedUploadReturnsVerify(t *testing.T) {
+	e := newEmailEnv(t)
+	decode := func(rec *httptest.ResponseRecorder) uploadedFile {
+		t.Helper()
+		var u uploadedFile
+		if err := json.Unmarshal(rec.Body.Bytes(), &u); err != nil {
+			t.Fatalf("decode %s: %v", rec.Body, err)
+		}
+		return u
+	}
+	cases := []struct {
+		name   string
+		link   files.UploadLinkInput
+		status int
+	}{
+		{"public", files.UploadLinkInput{Name: "open.txt"}, 200},
+		{"password", files.UploadLinkInput{Name: "pw.txt", Password: "pw"}, 401},
+		{"emails", files.UploadLinkInput{Name: "team.txt", AllowedEmails: []string{"@example.com"}}, 401},
+	}
+	for _, c := range cases {
+		rec := e.do(httptest.NewRequest(http.MethodPut, e.link(t, c.link), strings.NewReader("hello")))
+		u := decode(rec)
+		if rec.Code != http.StatusCreated || u.Verify.ExpectedStatus != c.status || !strings.Contains(u.Verify.Command, "'"+u.URL+"'") {
+			t.Fatalf("%s: %d %s", c.name, rec.Code, rec.Body)
+		}
+		if got := e.do(httptest.NewRequest(http.MethodGet, urlPath(u.File), nil)).Code; got != c.status {
+			t.Fatalf("%s: anonymous GET %d, verify says %d", c.name, got, c.status)
+		}
+	}
+	// A finished link's status carries it, for an agent resuming after the upload.
+	statusPath := e.link(t, files.UploadLinkInput{Name: "done.txt", Password: "pw"})
+	e.do(httptest.NewRequest(http.MethodPut, statusPath, strings.NewReader("hello")))
+	var st files.UploadStatus
+	if rec := e.do(httptest.NewRequest(http.MethodGet, statusPath+"?status", nil)); json.Unmarshal(rec.Body.Bytes(), &st) != nil ||
+		st.State != "done" || st.Verify == nil || st.Verify.ExpectedStatus != 401 || !strings.Contains(st.Verify.Command, "'"+st.File.URL+"'") {
+		t.Fatalf("done status: %s", rec.Body)
+	}
+	// Chunked completion carries it too.
+	path := e.link(t, files.UploadLinkInput{Name: "parts.bin"})
+	if rec := e.do(httptest.NewRequest(http.MethodPut, path+"?part=1", strings.NewReader("abc"))); rec.Code != http.StatusOK {
+		t.Fatalf("part: %d %s", rec.Code, rec.Body)
+	}
+	rec := e.do(httptest.NewRequest(http.MethodPost, path+"?complete=1", nil))
+	if u := decode(rec); rec.Code != http.StatusCreated || u.Verify.ExpectedStatus != 200 || !strings.Contains(u.Verify.Command, "sha256sum") {
+		t.Fatalf("complete: %d %s", rec.Code, rec.Body)
+	}
+	// So does a retry of a completed chunked upload.
+	rec = e.do(httptest.NewRequest(http.MethodPost, path+"?complete=1", nil))
+	if u := decode(rec); rec.Code != http.StatusCreated || u.Verify.ExpectedStatus != 200 {
+		t.Fatalf("complete retry: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// The command runs as is and prints what it promises.
+func TestVerifyCommandRuns(t *testing.T) {
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl not installed")
+	}
+	srv := httptest.NewServer(nil)
+	defer srv.Close()
+	svc, err := files.Open(context.Background(), files.Config{
+		DatabaseURL: pgtest.New(t), Blobs: blob.NewMemory(), BaseURL: srv.URL, Retention: time.Hour, MaxBytes: 1 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(svc.Close)
+	a := auth.NewService(auth.Config{Secret: secret, BaseURL: srv.URL})
+	mux := http.NewServeMux()
+	New(Config{Files: svc, Auth: a, Version: "test"}).Register(mux)
+	srv.Config.Handler = NoTransform(mux)
+
+	run := func(name, password string) (uploadedFile, string) {
+		link, err := svc.CreateUploadLink(context.Background(), files.UploadLinkInput{Name: name, Password: password, ExpiresAt: time.Now().Add(time.Hour)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.Post(srv.URL+"/upload/"+a.SignUpload(link.ID, time.Hour), "text/plain", strings.NewReader("hello verify"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var u uploadedFile
+		if err := json.NewDecoder(resp.Body).Decode(&u); err != nil {
+			t.Fatal(err)
+		}
+		out, err := exec.Command("sh", "-c", u.Verify.Command).CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s: %v\n%s", u.Verify.Command, err, out)
+		}
+		return u, string(out)
+	}
+	u, out := run("it's public.txt", "")
+	if !strings.Contains(out, "200 text/plain") || !strings.Contains(out, u.SHA256) {
+		t.Fatalf("public verify printed %q, want 200, type and %s", out, u.SHA256)
+	}
+	u, out = run("locked.txt", "pw")
+	if !strings.Contains(out, "401 text/html") || strings.Contains(out, u.SHA256) {
+		t.Fatalf("restricted verify printed %q", out)
 	}
 }
