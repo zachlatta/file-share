@@ -275,15 +275,13 @@ func (s *Service) authorize(w http.ResponseWriter, r *http.Request) {
 	var userID string
 	var tokenVersion int
 	if !s.CheckSecret(f.Get("secret_token")) {
-		p, ok := s.VerifyUserSecret(r.Context(), f.Get("secret_token"))
+		p, version, ok := s.verifyUserSecret(r.Context(), f.Get("secret_token"))
 		if !ok {
 			s.logger.WarnContext(r.Context(), "authorization rejected", "reason", "invalid_secret")
 			renderAuthorize(w, http.StatusUnauthorized, authorizeData{Fields: f, Error: "That secret token is not valid."})
 			return
 		}
-		var raw signedPayload
-		_ = s.verify(f.Get("secret_token"), "user_secret", &raw)
-		userID, tokenVersion = p.UserID, raw.TokenVersion
+		userID, tokenVersion = p.UserID, version
 	}
 	clientName, ok := ValidateClientName(f.Get("client_name"))
 	if !ok {
@@ -503,14 +501,22 @@ func (s *Service) SignUserSecret(userID, email string, tokenVersion int) (string
 // VerifyUserSecret verifies a user_secret token in multi-user mode and checks
 // that the user is still active with a matching token_version.
 func (s *Service) VerifyUserSecret(ctx context.Context, token string) (Principal, bool) {
+	p, _, ok := s.verifyUserSecret(ctx, token)
+	return p, ok
+}
+
+// verifyUserSecret is VerifyUserSecret that also returns the token_version
+// the token was signed with, for binding OAuth codes to it.
+func (s *Service) verifyUserSecret(ctx context.Context, token string) (Principal, int, bool) {
 	if s.singleUserMode || s.lookupUser == nil || token == "" {
-		return Principal{}, false
+		return Principal{}, 0, false
 	}
-	var p signedPayload
-	if err := s.verify(token, "user_secret", &p); err != nil {
-		return Principal{}, false
+	var raw signedPayload
+	if err := s.verify(token, "user_secret", &raw); err != nil {
+		return Principal{}, 0, false
 	}
-	return s.resolveUser(ctx, p.UserID, p.TokenVersion)
+	p, ok := s.resolveUser(ctx, raw.UserID, raw.TokenVersion)
+	return p, raw.TokenVersion, ok
 }
 
 func (s *Service) resolveUser(ctx context.Context, userID string, tokenVersion int) (Principal, bool) {
