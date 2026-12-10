@@ -96,3 +96,34 @@ func TestAdminAndClientIP(t *testing.T) {
 		t.Fatalf("admin token equal to MCP_SECRET: %v", err)
 	}
 }
+
+func TestSingleAndMultiUserConfig(t *testing.T) {
+	cfg, err := Load(env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.SingleUserMode || cfg.SuperUserEmail != "" {
+		t.Fatalf("defaults should be single-user with no super user: %+v", cfg)
+	}
+	cfg, err = Load(env(map[string]string{"SINGLE_USER_MODE": "false", "SUPER_USER_EMAIL": " Zach@HackClub.com "}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SingleUserMode || cfg.SuperUserEmail != "zach@hackclub.com" {
+		t.Fatalf("multi-user cfg = %+v", cfg)
+	}
+	if _, err := Load(env(map[string]string{"SINGLE_USER_MODE": "false"})); err == nil || !strings.Contains(err.Error(), "SUPER_USER_EMAIL") {
+		t.Fatalf("multi-user without super user should fail: %v", err)
+	}
+	if _, err := Load(env(map[string]string{"SINGLE_USER_MODE": "maybe"})); err == nil || !strings.Contains(err.Error(), "SINGLE_USER_MODE") {
+		t.Fatalf("invalid SINGLE_USER_MODE should fail: %v", err)
+	}
+	if _, err := Load(env(map[string]string{"SINGLE_USER_MODE": "false", "SUPER_USER_EMAIL": "not-an-email"})); err == nil || !strings.Contains(err.Error(), "SUPER_USER_EMAIL") {
+		t.Fatalf("invalid SUPER_USER_EMAIL should fail: %v", err)
+	}
+	// Single-user mode with SUPER_USER_EMAIL set is valid (allows toggling single-user mode on).
+	cfg, err = Load(env(map[string]string{"SINGLE_USER_MODE": "true", "SUPER_USER_EMAIL": "zach@hackclub.com"}))
+	if err != nil || !cfg.SingleUserMode || cfg.SuperUserEmail != "zach@hackclub.com" {
+		t.Fatalf("single-user with super user: %+v %v", cfg, err)
+	}
+}

@@ -41,6 +41,8 @@ var (
 	ErrLinkUsed   = errors.New("this upload link is in use or already used. GET the same upload URL with ?status before retrying")
 	ErrConflict   = errors.New("the file changed since you read it")
 	ErrAssembling = errors.New("upload is still assembling")
+	ErrForbidden  = errors.New("forbidden")
+	ErrUserExists = errors.New("user already exists")
 )
 
 type Config struct {
@@ -102,7 +104,8 @@ type File struct {
 	DeletedAt     *time.Time `json:"deleted_at,omitempty"`
 	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
 	// PurgeAt is when a deleted file will be permanently removed.
-	PurgeAt *time.Time `json:"purge_at,omitempty"`
+	PurgeAt     *time.Time `json:"purge_at,omitempty"`
+	OwnerUserID string     `json:"owner_user_id,omitempty"`
 
 	// PasswordStamp changes whenever the password changes, so access
 	// cookies can be bound to the current password.
@@ -221,6 +224,7 @@ type UploadInput struct {
 	// "@domain" entries.
 	AllowedEmails []string
 	Client        string
+	OwnerUserID   string
 }
 
 func (s *Service) Upload(ctx context.Context, in UploadInput) (File, error) {
@@ -295,8 +299,8 @@ func (s *Service) upload(ctx context.Context, in UploadInput, hash string) (File
 		if err := s.attachBlob(ctx, tx, v, staging); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO files (id, namespace, name, password_hash, allowed_emails, current_version, created_at, updated_at, expires_at)
-			VALUES ($1, $2, $3, NULLIF($4, ''), $5, 1, $6, $6, $7)`, id, ns, name, hash, emails, now, in.ExpiresAt); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO files (id, namespace, name, password_hash, allowed_emails, current_version, created_at, updated_at, expires_at, owner_user_id)
+			VALUES ($1, $2, $3, NULLIF($4, ''), $5, 1, $6, $6, $7, NULLIF($8, '')::uuid)`, id, ns, name, hash, emails, now, in.ExpiresAt, in.OwnerUserID); err != nil {
 			return err
 		}
 		return insertVersion(ctx, tx, id, 1, v, now, in.Client, "")

@@ -14,8 +14,13 @@ button.secondary{background:var(--chip);color:var(--fg)}
 button.link{background:none;color:var(--accent);padding:0}
 .error{color:#c0392b}
 .hint{color:var(--muted);font-size:.9rem}
-#filters,#listening-filters{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin-bottom:.75rem}
+#filters,#listening-filters,#add-user-form{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin-bottom:.75rem}
 #search,#listening-namespace{min-width:18rem;flex:1}
+#new-user-email,#new-user-name{min-width:14rem}
+.token-box{border:1px solid var(--line);border-radius:8px;padding:.75rem 1rem;margin:.75rem 0;background:var(--chip)}
+.token-row{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin:.4rem 0}
+.token-row code{word-break:break-all;flex:1;font-size:.85rem}
+td.actions{display:flex;flex-wrap:wrap;gap:.75rem}
 .chip{background:var(--chip);border-radius:999px;padding:.25rem .4rem .25rem .75rem}
 .chip button{background:none;color:var(--fg);padding:0 .3rem}
 .scroll{overflow-x:auto}

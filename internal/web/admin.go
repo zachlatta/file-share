@@ -4,11 +4,13 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
+	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/zachlatta/file-share/internal/auth"
 	"github.com/zachlatta/file-share/internal/files"
 )
 
@@ -23,18 +25,28 @@ var adminAssets embed.FS
 const adminCSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; " +
 	"form-action 'none'; frame-ancestors 'none'; base-uri 'none'"
 
+func (h *Handler) adminEnabled() bool {
+	return h.adminToken != "" || (h.auth != nil && !h.auth.SingleUserMode())
+}
+
 func (h *Handler) registerAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("GET /admin", h.adminAsset("admin/index.html", "text/html; charset=utf-8"))
 	mux.HandleFunc("GET /admin/app.js", h.adminAsset("admin/app.js", "text/javascript; charset=utf-8"))
 	mux.HandleFunc("GET /admin/app.css", h.adminAsset("admin/app.css", "text/css; charset=utf-8"))
+	mux.Handle("GET /api/admin/me", h.requireAdmin(h.adminMe))
 	mux.Handle("GET /api/admin/access", h.requireAdmin(h.adminAccess))
 	mux.Handle("GET /api/admin/files", h.requireAdmin(h.adminFiles))
 	mux.Handle("GET /api/admin/listening", h.requireAdmin(h.adminListening))
+	mux.Handle("GET /api/admin/users", h.requireAdmin(h.adminUsersList))
+	mux.Handle("POST /api/admin/users", h.requireAdmin(h.adminUsersCreate))
+	mux.Handle("PATCH /api/admin/users/{id}", h.requireAdmin(h.adminUsersUpdate))
+	mux.Handle("POST /api/admin/users/{id}/token", h.requireAdmin(h.adminUsersRotateToken))
+	mux.Handle("DELETE /api/admin/users/{id}", h.requireAdmin(h.adminUsersDelete))
 }
 
 func (h *Handler) adminAsset(name, contentType string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if h.adminToken == "" {
+		if !h.adminEnabled() {
 			http.NotFound(w, r)
 			return
 		}
@@ -55,24 +67,216 @@ func (h *Handler) adminAsset(name, contentType string) http.HandlerFunc {
 	}
 }
 
-// requireAdmin checks "Authorization: Bearer <ADMIN_TOKEN>" in constant time.
+// requireAdmin checks "Authorization: Bearer <token>" in constant time against
+// ADMIN_TOKEN (root super_admin) or, in multi-user mode, an active admin or
+// super_admin user's secret token.
 func (h *Handler) requireAdmin(next http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if h.adminToken == "" {
+		if !h.adminEnabled() {
 			http.NotFound(w, r)
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		header := r.Header.Get("Authorization")
 		token, ok := strings.CutPrefix(header, "Bearer ")
-		got, want := sha256.Sum256([]byte(strings.TrimSpace(token))), sha256.Sum256([]byte(h.adminToken))
-		if !ok || subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
+		token = strings.TrimSpace(token)
+		if !ok || token == "" {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="file-share-admin"`)
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid admin token"})
 			return
 		}
-		next(w, r)
+		if h.adminToken != "" {
+			got, want := sha256.Sum256([]byte(token)), sha256.Sum256([]byte(h.adminToken))
+			if subtle.ConstantTimeCompare(got[:], want[:]) == 1 {
+				p := auth.Principal{IsRoot: true, Role: string(files.RoleSuperAdmin)}
+				next(w, r.WithContext(auth.WithPrincipal(r.Context(), p)))
+				return
+			}
+		}
+		if h.auth != nil {
+			if p, valid := h.auth.VerifyUserSecret(r.Context(), token); valid {
+				if !p.IsAdmin() {
+					writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin role required"})
+					return
+				}
+				next(w, r.WithContext(auth.WithPrincipal(r.Context(), p)))
+				return
+			}
+		}
+		w.Header().Set("WWW-Authenticate", `Bearer realm="file-share-admin"`)
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid admin token"})
 	})
+}
+
+func (h *Handler) adminMe(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	single := h.auth == nil || h.auth.SingleUserMode()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user_id":          p.UserID,
+		"email":            p.Email,
+		"role":             p.Role,
+		"is_root":          p.IsRoot,
+		"single_user_mode": single,
+	})
+}
+
+func (h *Handler) requireMultiUser(w http.ResponseWriter) bool {
+	if h.auth == nil || h.auth.SingleUserMode() {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "instance is in single-user mode"})
+		return false
+	}
+	return true
+}
+
+func (h *Handler) adminUsersList(w http.ResponseWriter, r *http.Request) {
+	if !h.requireMultiUser(w) {
+		return
+	}
+	users, err := h.files.ListUsers(r.Context())
+	if users == nil {
+		users = []files.User{}
+	}
+	respond(w, http.StatusOK, map[string]any{"users": users}, err)
+}
+
+func (h *Handler) adminUsersCreate(w http.ResponseWriter, r *http.Request) {
+	if !h.requireMultiUser(w) {
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	var body struct {
+		Email string `json:"email"`
+		Name  string `json:"name"`
+		Role  string `json:"role"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	role := files.Role(strings.TrimSpace(body.Role))
+	if role == "" {
+		role = files.RoleUser
+	}
+	p, _ := auth.PrincipalFromContext(r.Context())
+	if role == files.RoleAdmin && !p.IsSuperAdmin() {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "only super_admin can create admin users"})
+		return
+	}
+	createdBy := p.Email
+	if createdBy == "" {
+		createdBy = "admin-token"
+	}
+	u, err := h.files.CreateUser(r.Context(), files.CreateUserInput{
+		Email: body.Email, Name: body.Name, Role: role, CreatedBy: createdBy,
+	})
+	if err != nil {
+		respond(w, 0, nil, err)
+		return
+	}
+	tok, err := h.auth.SignUserSecret(u.ID, u.Email, u.TokenVersion)
+	if err != nil {
+		respond(w, 0, nil, err)
+		return
+	}
+	h.logger.InfoContext(r.Context(), "user created", "user_id", u.ID, "email", u.Email, "role", u.Role, "by", createdBy)
+	writeJSON(w, http.StatusCreated, map[string]any{"user": u, "token": tok})
+}
+
+func (h *Handler) adminUsersUpdate(w http.ResponseWriter, r *http.Request) {
+	if !h.requireMultiUser(w) {
+		return
+	}
+	id := r.PathValue("id")
+	target, err := h.files.GetUser(r.Context(), id)
+	if err != nil {
+		respond(w, 0, nil, err)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	var body struct {
+		Name   *string `json:"name"`
+		Role   *string `json:"role"`
+		Active *bool   `json:"active"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	p, _ := auth.PrincipalFromContext(r.Context())
+	if !p.IsSuperAdmin() {
+		if target.Role != files.RoleUser {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "only super_admin can modify admin or super_admin users"})
+			return
+		}
+		if body.Role != nil && files.Role(*body.Role) != files.RoleUser {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "only super_admin can change user roles"})
+			return
+		}
+	}
+	var rolePtr *files.Role
+	if body.Role != nil {
+		rv := files.Role(strings.TrimSpace(*body.Role))
+		rolePtr = &rv
+	}
+	updated, err := h.files.UpdateUser(r.Context(), target.ID, files.UpdateUserInput{
+		Name: body.Name, Role: rolePtr, Active: body.Active,
+	})
+	if err != nil {
+		respond(w, 0, nil, err)
+		return
+	}
+	h.logger.InfoContext(r.Context(), "user updated", "user_id", updated.ID, "role", updated.Role, "active", updated.Active)
+	writeJSON(w, http.StatusOK, map[string]any{"user": updated})
+}
+
+func (h *Handler) adminUsersRotateToken(w http.ResponseWriter, r *http.Request) {
+	if !h.requireMultiUser(w) {
+		return
+	}
+	target, err := h.files.GetUser(r.Context(), r.PathValue("id"))
+	if err != nil {
+		respond(w, 0, nil, err)
+		return
+	}
+	p, _ := auth.PrincipalFromContext(r.Context())
+	if !p.IsSuperAdmin() && target.Role != files.RoleUser && target.ID != p.UserID {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "only super_admin can rotate tokens for other admins"})
+		return
+	}
+	updated, err := h.files.RotateUserToken(r.Context(), target.ID)
+	if err != nil {
+		respond(w, 0, nil, err)
+		return
+	}
+	tok, err := h.auth.SignUserSecret(updated.ID, updated.Email, updated.TokenVersion)
+	if err != nil {
+		respond(w, 0, nil, err)
+		return
+	}
+	h.logger.InfoContext(r.Context(), "user token rotated", "user_id", updated.ID, "email", updated.Email)
+	writeJSON(w, http.StatusOK, map[string]any{"user": updated, "token": tok})
+}
+
+func (h *Handler) adminUsersDelete(w http.ResponseWriter, r *http.Request) {
+	if !h.requireMultiUser(w) {
+		return
+	}
+	target, err := h.files.GetUser(r.Context(), r.PathValue("id"))
+	if err != nil {
+		respond(w, 0, nil, err)
+		return
+	}
+	p, _ := auth.PrincipalFromContext(r.Context())
+	if !p.IsSuperAdmin() && target.Role != files.RoleUser {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "only super_admin can delete admin or super_admin users"})
+		return
+	}
+	if err := h.files.DeleteUser(r.Context(), target.ID); err != nil {
+		respond(w, 0, nil, err)
+		return
+	}
+	h.logger.InfoContext(r.Context(), "user deleted", "user_id", target.ID, "email", target.Email)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (h *Handler) adminAccess(w http.ResponseWriter, r *http.Request) {

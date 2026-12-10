@@ -5,8 +5,10 @@
 (() => {
   "use strict";
   let token = "";
+  let me = null;
   let fileFilter = null;
   let oldest = 0;
+  let lastIssuedToken = "";
 
   const $ = (id) => document.getElementById(id);
   const el = (tag, text, cls) => {
@@ -17,15 +19,44 @@
   };
   const when = (iso) => (iso ? new Date(iso).toLocaleString() : "—");
 
-  async function api(path) {
-    const res = await fetch(path, { headers: { Authorization: "Bearer " + token }, cache: "no-store", credentials: "omit" });
+  async function api(path, opts) {
+    const headers = { Authorization: "Bearer " + token };
+    let body;
+    if (opts && opts.body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      body = JSON.stringify(opts.body);
+    }
+    const res = await fetch(path, {
+      method: (opts && opts.method) || "GET",
+      headers,
+      body,
+      cache: "no-store",
+      credentials: "omit",
+    });
     if (res.status === 401) throw new Error("unauthorized");
-    if (!res.ok) throw new Error("HTTP " + res.status);
-    return res.json();
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+    return data;
+  }
+
+  function clearIssuedToken() {
+    lastIssuedToken = "";
+    $("issued-token").hidden = true;
+    $("issued-token-label").textContent = "";
+    $("issued-token-value").textContent = "";
+  }
+
+  function showIssuedToken(email, secret) {
+    lastIssuedToken = secret;
+    $("issued-token-label").textContent = "Secret token for " + email;
+    $("issued-token-value").textContent = secret;
+    $("issued-token").hidden = false;
   }
 
   function showLogin(message) {
     token = "";
+    me = null;
+    clearIssuedToken();
     $("dashboard").hidden = true;
     $("login-view").hidden = false;
     $("login-error").hidden = !message;
@@ -34,18 +65,31 @@
     $("token").focus();
   }
 
+  function isSuperAdmin() {
+    return !!(me && (me.is_root || me.role === "super_admin"));
+  }
+
   async function signIn(event) {
     event.preventDefault();
     token = $("token").value.trim();
     $("token").value = "";
     try {
+      me = await api("/api/admin/me");
       await loadFiles();
     } catch (err) {
-      showLogin(err.message === "unauthorized" ? "That admin token is not valid." : "Could not reach the server: " + err.message);
+      showLogin(err.message === "unauthorized" ? "That token is not valid." : err.message);
       return;
     }
+    $("whoami").textContent = me.email ? (me.email + " (" + me.role + ")") : "Admin token";
+    $("users-section").hidden = !!me.single_user_mode;
+    const roleSelect = $("new-user-role");
+    roleSelect.hidden = !isSuperAdmin();
+    roleSelect.value = "user";
     $("login-view").hidden = true;
     $("dashboard").hidden = false;
+    if (!me.single_user_mode) {
+      await loadUsers();
+    }
     await loadListening();
     await loadLog(false);
   }
@@ -56,6 +100,98 @@
     } catch (err) {
       if (err.message === "unauthorized") showLogin("Session ended. Sign in again.");
       else alert("Error: " + err.message);
+    }
+  }
+
+  async function loadUsers() {
+    if (!me || me.single_user_mode) return;
+    $("users-error").hidden = true;
+    const data = await api("/api/admin/users");
+    const body = $("users-table").tBodies[0];
+    body.replaceChildren();
+    for (const u of data.users) {
+      const row = el("tr");
+      const statusCell = el("td");
+      statusCell.append(el("span", u.active ? "active" : "disabled", "badge " + (u.active ? "view" : "denied")));
+      row.append(
+        el("td", u.email, "wrap"),
+        el("td", u.name || "—", "wrap"),
+        el("td", u.role),
+        statusCell,
+        el("td", when(u.created_at)),
+      );
+      const actions = el("td", null, "actions");
+      const canManage = isSuperAdmin() ? u.role !== "super_admin" : u.role === "user";
+      const canRotate = isSuperAdmin() || u.role === "user" || (me && u.id === me.user_id);
+
+      if (canRotate && u.active) {
+        const rotBtn = el("button", "Rotate token", "link");
+        rotBtn.type = "button";
+        rotBtn.addEventListener("click", () => guarded(async () => {
+          if (!confirm("Rotate secret token for " + u.email + "? Their previous token will stop working immediately.")) return;
+          const res = await api("/api/admin/users/" + encodeURIComponent(u.id) + "/token", { method: "POST" });
+          showIssuedToken(res.user.email, res.token);
+          await loadUsers();
+        }));
+        actions.append(rotBtn);
+      }
+
+      if (canManage) {
+        if (isSuperAdmin()) {
+          const nextRole = u.role === "admin" ? "user" : "admin";
+          const roleBtn = el("button", u.role === "admin" ? "Demote" : "Make admin", "link");
+          roleBtn.type = "button";
+          roleBtn.addEventListener("click", () => guarded(async () => {
+            await api("/api/admin/users/" + encodeURIComponent(u.id), { method: "PATCH", body: { role: nextRole } });
+            await loadUsers();
+          }));
+          actions.append(roleBtn);
+        }
+
+        const toggleBtn = el("button", u.active ? "Disable" : "Enable", "link");
+        toggleBtn.type = "button";
+        toggleBtn.addEventListener("click", () => guarded(async () => {
+          await api("/api/admin/users/" + encodeURIComponent(u.id), { method: "PATCH", body: { active: !u.active } });
+          await loadUsers();
+        }));
+        actions.append(toggleBtn);
+
+        const delBtn = el("button", "Delete", "link");
+        delBtn.type = "button";
+        delBtn.addEventListener("click", () => guarded(async () => {
+          if (!confirm("Delete user " + u.email + "? Their existing files remain, but their tokens stop working.")) return;
+          await api("/api/admin/users/" + encodeURIComponent(u.id), { method: "DELETE" });
+          await loadUsers();
+        }));
+        actions.append(delBtn);
+      }
+
+      row.append(actions);
+      body.append(row);
+    }
+    $("users-empty").hidden = data.users.length > 0;
+  }
+
+  async function addUser(event) {
+    event.preventDefault();
+    $("users-error").hidden = true;
+    const email = $("new-user-email").value.trim();
+    const name = $("new-user-name").value.trim();
+    const role = isSuperAdmin() ? $("new-user-role").value : "user";
+    try {
+      const res = await api("/api/admin/users", { method: "POST", body: { email, name, role } });
+      $("new-user-email").value = "";
+      $("new-user-name").value = "";
+      $("new-user-role").value = "user";
+      showIssuedToken(res.user.email, res.token);
+      await loadUsers();
+    } catch (err) {
+      if (err.message === "unauthorized") {
+        showLogin("Session ended. Sign in again.");
+        return;
+      }
+      $("users-error").textContent = err.message;
+      $("users-error").hidden = false;
     }
   }
 
@@ -162,7 +298,17 @@
   document.addEventListener("DOMContentLoaded", () => {
     $("login-form").addEventListener("submit", signIn);
     $("logout").addEventListener("click", () => showLogin(""));
-    $("refresh").addEventListener("click", () => guarded(async () => { await loadFiles(); await loadListening(); await loadLog(false); }));
+    $("add-user-form").addEventListener("submit", addUser);
+    $("copy-token").addEventListener("click", () => {
+      if (lastIssuedToken && navigator.clipboard) navigator.clipboard.writeText(lastIssuedToken);
+    });
+    $("dismiss-token").addEventListener("click", clearIssuedToken);
+    $("refresh").addEventListener("click", () => guarded(async () => {
+      if (me && !me.single_user_mode) await loadUsers();
+      await loadFiles();
+      await loadListening();
+      await loadLog(false);
+    }));
     $("listening-filters").addEventListener("submit", (event) => { event.preventDefault(); guarded(loadListening); });
     $("listening-since").addEventListener("change", () => guarded(loadListening));
     $("filters").addEventListener("submit", (event) => { event.preventDefault(); guarded(() => loadLog(false)); });

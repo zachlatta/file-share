@@ -38,6 +38,13 @@ type Config struct {
 	// carries the visitor's IP (e.g. CF-Connecting-IP). Empty means the
 	// socket address.
 	ClientIPHeader string
+	// SingleUserMode restricts the instance to one owner (MCP_SECRET /
+	// ADMIN_TOKEN only). Default true for backward compatibility. Set
+	// SINGLE_USER_MODE=false and SUPER_USER_EMAIL to enable multi-user mode.
+	SingleUserMode bool
+	// SuperUserEmail is the normalized email of the bootstrapped super_admin
+	// user when SingleUserMode is false.
+	SuperUserEmail string
 }
 
 func Load(getenv func(string) string) (Config, error) {
@@ -64,6 +71,21 @@ func Load(getenv func(string) string) (Config, error) {
 		HCAURL:          strings.TrimRight(get("HCA_URL", "https://auth.hackclub.com"), "/"),
 		AdminToken:      get("ADMIN_TOKEN", ""),
 		ClientIPHeader:  get("CLIENT_IP_HEADER", ""),
+		SingleUserMode:  true,
+		SuperUserEmail:  strings.ToLower(get("SUPER_USER_EMAIL", "")),
+	}
+	if raw := get("SINGLE_USER_MODE", ""); raw != "" {
+		b, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, errors.New("SINGLE_USER_MODE must be true or false")
+		}
+		cfg.SingleUserMode = b
+	}
+	if cfg.SuperUserEmail != "" && !validEmail(cfg.SuperUserEmail) {
+		return Config{}, errors.New("SUPER_USER_EMAIL must be a valid email address")
+	}
+	if !cfg.SingleUserMode && cfg.SuperUserEmail == "" {
+		return Config{}, errors.New("SUPER_USER_EMAIL is required when SINGLE_USER_MODE is false")
 	}
 	cfg.PublicURL = strings.TrimRight(get("PUBLIC_URL", "http://"+cfg.Addr), "/")
 
@@ -117,4 +139,9 @@ func checkPublicURL(value string) error {
 		return nil
 	}
 	return errors.New("PUBLIC_URL must use https unless it is a loopback address")
+}
+
+func validEmail(email string) bool {
+	local, domain, ok := strings.Cut(email, "@")
+	return ok && local != "" && domain != "" && !strings.ContainsAny(email, " \t\r\n") && strings.Contains(domain, ".") && !strings.Contains(domain, "@")
 }

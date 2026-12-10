@@ -297,3 +297,137 @@ func TestAppPagesSayNoTransform(t *testing.T) {
 		}
 	}
 }
+
+func oauthWithSecret(t *testing.T, base, secretVal string) string {
+	t.Helper()
+	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	redirect := "http://127.0.0.1:9999/callback"
+	resp, err := http.Post(base+"/oauth/register", "application/json", strings.NewReader(`{"client_name":"e2e","redirect_uris":["`+redirect+`"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reg struct {
+		ClientID string `json:"client_id"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&reg)
+	resp.Body.Close()
+	verifier := strings.Repeat("v", 64)
+	sum := sha256.Sum256([]byte(verifier))
+	resp, err = noRedirect.PostForm(base+"/oauth/authorize", url.Values{
+		"client_id": {reg.ClientID}, "redirect_uri": {redirect}, "response_type": {"code"},
+		"code_challenge": {base64.RawURLEncoding.EncodeToString(sum[:])}, "code_challenge_method": {"S256"},
+		"secret_token": {secretVal}, "client_name": {"e2e-user"},
+	})
+	if err != nil || resp.StatusCode != http.StatusFound {
+		t.Fatalf("authorize: %v %v", resp.StatusCode, err)
+	}
+	loc, _ := url.Parse(resp.Header.Get("Location"))
+	resp, err = http.PostForm(base+"/oauth/token", url.Values{
+		"grant_type": {"authorization_code"}, "code": {loc.Query().Get("code")}, "client_id": {reg.ClientID},
+		"redirect_uri": {redirect}, "code_verifier": {verifier},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var tok struct {
+		AccessToken string `json:"access_token"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&tok)
+	if tok.AccessToken == "" {
+		t.Fatal("no access token")
+	}
+	return tok.AccessToken
+}
+
+func TestMultiUserEndToEnd(t *testing.T) {
+	server := httptest.NewUnstartedServer(nil)
+	server.Start()
+	t.Cleanup(server.Close)
+	adminToken := "admin-e2e-secret-0123456789abcdef"
+	cfg := config.Config{
+		Secret: secret, PublicURL: server.URL, DatabaseURL: pgtest.New(t),
+		Retention: 30 * 24 * time.Hour, MaxUploadBytes: 10 << 20, PurgeInterval: time.Hour, Version: "test",
+		AdminToken: adminToken, SingleUserMode: false, SuperUserEmail: "zach@hackclub.com",
+	}
+	a, err := New(context.Background(), cfg, Options{Blobs: blob.NewMemory()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(a.Close)
+	server.Config.Handler = a.Handler()
+
+	// 1. Verify super_admin was bootstrapped and issue their user secret via admin API.
+	req, _ := http.NewRequest(http.MethodGet, server.URL+"/api/admin/users", nil)
+	req.Header.Set("Authorization", "Bearer "+adminToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("list users: %v %v", resp, err)
+	}
+	var listResp struct {
+		Users []files.User `json:"users"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&listResp)
+	resp.Body.Close()
+	if len(listResp.Users) != 1 || listResp.Users[0].Email != "zach@hackclub.com" || listResp.Users[0].Role != files.RoleSuperAdmin {
+		t.Fatalf("bootstrapped users = %+v", listResp.Users)
+	}
+	superID := listResp.Users[0].ID
+
+	rotReq, _ := http.NewRequest(http.MethodPost, server.URL+"/api/admin/users/"+superID+"/token", nil)
+	rotReq.Header.Set("Authorization", "Bearer "+adminToken)
+	rotResp, err := http.DefaultClient.Do(rotReq)
+	if err != nil || rotResp.StatusCode != http.StatusOK {
+		t.Fatalf("rotate super token: %v %v", rotResp, err)
+	}
+	var superTokResp struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(rotResp.Body).Decode(&superTokResp)
+	rotResp.Body.Close()
+
+	// 2. Super admin connects to MCP via OAuth using their user_secret and creates a sub-user.
+	superAccess := oauthWithSecret(t, server.URL, superTokResp.Token)
+	client := mcp.NewClient(&mcp.Implementation{Name: "super", Version: "test"}, nil)
+	session, err := client.Connect(t.Context(), &mcp.StreamableClientTransport{
+		Endpoint: server.URL + "/mcp", HTTPClient: &http.Client{Transport: bearerTransport{superAccess}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("super connect: %v", err)
+	}
+	defer session.Close()
+
+	createRes, err := session.CallTool(t.Context(), &mcp.CallToolParams{
+		Name: "create_user", Arguments: map[string]any{"email": "alice@hackclub.com", "name": "Alice"},
+	})
+	if err != nil || createRes.IsError {
+		t.Fatalf("create_user: %v %+v", err, createRes)
+	}
+	var aliceCreated struct {
+		User  files.User `json:"user"`
+		Token string     `json:"token"`
+	}
+	_ = json.Unmarshal([]byte(createRes.Content[0].(*mcp.TextContent).Text), &aliceCreated)
+
+	// 3. Sub-user connects via OAuth, uploads a file, and is denied list_users.
+	aliceAccess := oauthWithSecret(t, server.URL, aliceCreated.Token)
+	aliceClient := mcp.NewClient(&mcp.Implementation{Name: "alice", Version: "test"}, nil)
+	aliceSession, err := aliceClient.Connect(t.Context(), &mcp.StreamableClientTransport{
+		Endpoint: server.URL + "/mcp", HTTPClient: &http.Client{Transport: bearerTransport{aliceAccess}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("alice connect: %v", err)
+	}
+	defer aliceSession.Close()
+
+	upRes, err := aliceSession.CallTool(t.Context(), &mcp.CallToolParams{
+		Name: "upload_file", Arguments: map[string]any{"name": "hi.txt", "content_text": "hello from alice"},
+	})
+	if err != nil || upRes.IsError {
+		t.Fatalf("alice upload_file: %v %+v", err, upRes)
+	}
+	listUsersRes, err := aliceSession.CallTool(t.Context(), &mcp.CallToolParams{Name: "list_users"})
+	if err != nil || !listUsersRes.IsError {
+		t.Fatalf("alice should not list_users: %v %+v", err, listUsersRes)
+	}
+}

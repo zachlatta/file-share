@@ -476,9 +476,20 @@ func (h *Handler) create(r *http.Request, client, namespace, name string) (files
 		if err != nil {
 			return files.File{}, err
 		}
+		p := h.apiPrincipal(r)
+		if !p.IsAdmin() && u.namespace != "" {
+			ok, err := h.files.NamespaceAccessibleBy(r.Context(), u.namespace, p.UserID)
+			if err != nil {
+				return files.File{}, err
+			}
+			if !ok {
+				return files.File{}, fmt.Errorf("%w: namespace belongs to another user", files.ErrForbidden)
+			}
+		}
 		return h.files.Upload(r.Context(), files.UploadInput{
 			Namespace: u.namespace, Name: u.name, ContentType: u.contentType,
 			Body: u.body, Size: u.size, Password: u.password, AllowedEmails: u.emails, Client: client, ExpiresAt: expiry,
+			OwnerUserID: p.UserID,
 		})
 	})
 }
@@ -501,10 +512,25 @@ func (h *Handler) replace(r *http.Request, client, id string, expected int) (fil
 	})
 }
 
+func (h *Handler) apiPrincipal(r *http.Request) auth.Principal {
+	if p, ok := auth.PrincipalFromContext(r.Context()); ok {
+		return p
+	}
+	return auth.Principal{IsRoot: true, Role: string(files.RoleSuperAdmin)}
+}
+
 // apiFile resolves the {id} path value, which may be a file ID, a public URL
 // or "namespace/name" (URL-escaped).
 func (h *Handler) apiFile(r *http.Request) (files.File, error) {
-	return h.files.Resolve(r.Context(), r.PathValue("id"))
+	f, err := h.files.Resolve(r.Context(), r.PathValue("id"))
+	if err != nil {
+		return files.File{}, err
+	}
+	p := h.apiPrincipal(r)
+	if !p.IsAdmin() && f.OwnerUserID != p.UserID {
+		return files.File{}, files.ErrNotFound
+	}
+	return f, nil
 }
 
 // queryInt reads an optional non-negative integer query parameter.
@@ -668,9 +694,13 @@ func (h *Handler) apiList(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	offset, _ := strconv.Atoi(q.Get("offset"))
-	list, err := h.files.List(r.Context(), files.ListOptions{
+	opts := files.ListOptions{
 		Namespace: q.Get("namespace"), Query: q.Get("q"), Deleted: q.Get("deleted") == "true", Limit: limit, Offset: offset,
-	})
+	}
+	if p := h.apiPrincipal(r); !p.IsAdmin() {
+		opts.OwnerUserID = p.UserID
+	}
+	list, err := h.files.List(r.Context(), opts)
 	if list == nil {
 		list = []files.File{}
 	}
@@ -790,7 +820,9 @@ func StatusFor(err error) int {
 	switch {
 	case errors.Is(err, files.ErrNotFound):
 		return http.StatusNotFound
-	case errors.Is(err, files.ErrExists), errors.Is(err, files.ErrConflict):
+	case errors.Is(err, files.ErrForbidden):
+		return http.StatusForbidden
+	case errors.Is(err, files.ErrExists), errors.Is(err, files.ErrConflict), errors.Is(err, files.ErrUserExists):
 		return http.StatusConflict
 	case errors.Is(err, files.ErrTooLarge), errors.As(err, &maxBytes):
 		return http.StatusRequestEntityTooLarge

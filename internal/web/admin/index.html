@@ -11,9 +11,9 @@
 <body>
 <main id="login-view">
   <h1>file-share admin</h1>
-  <p class="hint">Sign in with the admin token to see who opened protected files and what was listened to.</p>
+  <p class="hint">Sign in with the admin token, or with an admin user's secret token in multi-user mode.</p>
   <form id="login-form">
-    <label for="token">Admin token</label>
+    <label for="token">Admin or user token</label>
     <input id="token" name="token" type="text" class="masked" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" required autofocus>
     <button type="submit">Sign in</button>
     <p id="login-error" class="error" hidden></p>
@@ -24,9 +24,39 @@
 <main id="dashboard" hidden>
   <header>
     <h1>file-share admin</h1>
+    <span id="whoami" class="hint"></span>
     <button id="refresh" type="button">Refresh</button>
     <button id="logout" type="button" class="secondary">Sign out</button>
   </header>
+
+  <section id="users-section" hidden>
+    <h2>Users</h2>
+    <p class="hint">Manage who can upload and connect via MCP or the HTTP API. User tokens are shown once when created or rotated.</p>
+    <form id="add-user-form">
+      <input id="new-user-email" type="email" placeholder="user@hackclub.com" aria-label="Email" required>
+      <input id="new-user-name" type="text" placeholder="Display name (optional)" aria-label="Name" maxlength="120">
+      <select id="new-user-role" aria-label="Role">
+        <option value="user" selected>user</option>
+        <option value="admin">admin</option>
+      </select>
+      <button type="submit">Add user</button>
+    </form>
+    <p id="users-error" class="error" hidden></p>
+    <div id="issued-token" class="token-box" hidden>
+      <div><strong id="issued-token-label"></strong></div>
+      <div class="token-row">
+        <code id="issued-token-value"></code>
+        <button id="copy-token" type="button" class="secondary">Copy</button>
+        <button id="dismiss-token" type="button" class="secondary">Dismiss</button>
+      </div>
+      <p class="hint">Copy this secret token now. It is not stored and will not be shown again. Use it on the MCP OAuth authorize page or as <code>Authorization: Bearer &lt;client&gt;:&lt;token&gt;</code>.</p>
+    </div>
+    <div class="scroll"><table id="users-table">
+      <thead><tr><th>Email</th><th>Name</th><th>Role</th><th>Status</th><th>Created</th><th>Actions</th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+    <p id="users-empty" class="hint" hidden>No users yet.</p>
+  </section>
 
   <section>
     <h2>Protected and expiring files</h2>

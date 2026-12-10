@@ -57,7 +57,25 @@ func New(ctx context.Context, cfg config.Config, opts Options) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
-	authService := auth.NewService(auth.Config{Secret: cfg.Secret, BaseURL: cfg.PublicURL, Logger: logger})
+	if !cfg.SingleUserMode && cfg.SuperUserEmail != "" {
+		if _, err := svc.EnsureSuperAdmin(ctx, cfg.SuperUserEmail); err != nil {
+			svc.Close()
+			return nil, fmt.Errorf("bootstrap super user: %w", err)
+		}
+	}
+	authService := auth.NewService(auth.Config{
+		Secret:         cfg.Secret,
+		BaseURL:        cfg.PublicURL,
+		SingleUserMode: cfg.SingleUserMode,
+		LookupUser: func(ctx context.Context, userID string) (auth.UserRecord, error) {
+			u, err := svc.GetUser(ctx, userID)
+			if err != nil {
+				return auth.UserRecord{}, err
+			}
+			return auth.UserRecord{ID: u.ID, Email: u.Email, Role: string(u.Role), TokenVersion: u.TokenVersion, Active: u.Active}, nil
+		},
+		Logger: logger,
+	})
 
 	mux := http.NewServeMux()
 	authService.RegisterHandlers(mux)

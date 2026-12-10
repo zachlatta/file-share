@@ -66,8 +66,9 @@ type AccessQuery struct {
 	// agent or file name.
 	Search string
 	// Before returns only events with a smaller ID, for paging.
-	Before int64
-	Limit  int
+	Before      int64
+	Limit       int
+	OwnerUserID string
 }
 
 // ListAccess returns audit-log events, newest first.
@@ -95,6 +96,12 @@ func (s *Service) ListAccess(ctx context.Context, q AccessQuery) ([]AccessEvent,
 	}
 	if q.Before > 0 {
 		add("id < $%d", q.Before)
+	}
+	if q.OwnerUserID != "" {
+		if _, err := uuid.Parse(q.OwnerUserID); err != nil {
+			return nil, fmt.Errorf("%w: owner_user_id must be a UUID", ErrInvalid)
+		}
+		add("EXISTS (SELECT 1 FROM files WHERE files.id = access_events.file_id AND files.owner_user_id = $%d)", q.OwnerUserID)
 	}
 	args = append(args, q.Limit)
 	rows, err := s.db.Query(ctx, `SELECT `+accessColumns+` FROM access_events WHERE `+strings.Join(where, " AND ")+
@@ -142,7 +149,7 @@ func (s *Service) RestrictedFiles(ctx context.Context) ([]RestrictedFile, error)
 	for rows.Next() {
 		var r RestrictedFile
 		err := rows.Scan(&r.ID, &r.Namespace, &r.Name, &r.passwordHash, &r.Version, &r.CreatedAt, &r.UpdatedAt, &r.DeletedAt,
-			&r.Size, &r.ContentType, &r.SHA256, &r.AllowedEmails, &r.ExpiresAt, &r.Views, &r.Viewers, &r.Denied, &r.LastViewedAt)
+			&r.Size, &r.ContentType, &r.SHA256, &r.AllowedEmails, &r.ExpiresAt, &r.OwnerUserID, &r.Views, &r.Viewers, &r.Denied, &r.LastViewedAt)
 		if err != nil {
 			return nil, err
 		}

@@ -21,14 +21,14 @@ import (
 )
 
 const fileColumns = `f.id::text, f.namespace::text, f.name, COALESCE(f.password_hash, ''), f.current_version,
-	f.created_at, f.updated_at, f.deleted_at, v.size, v.content_type, v.sha256, f.allowed_emails, f.expires_at`
+	f.created_at, f.updated_at, f.deleted_at, v.size, v.content_type, v.sha256, f.allowed_emails, f.expires_at, COALESCE(f.owner_user_id::text, '')`
 
 const fileFrom = ` FROM files f JOIN versions v ON v.file_id = f.id AND v.number = f.current_version`
 
 func (s *Service) scanFile(row pgx.Row) (File, error) {
 	var f File
 	err := row.Scan(&f.ID, &f.Namespace, &f.Name, &f.passwordHash, &f.Version,
-		&f.CreatedAt, &f.UpdatedAt, &f.DeletedAt, &f.Size, &f.ContentType, &f.SHA256, &f.AllowedEmails, &f.ExpiresAt)
+		&f.CreatedAt, &f.UpdatedAt, &f.DeletedAt, &f.Size, &f.ContentType, &f.SHA256, &f.AllowedEmails, &f.ExpiresAt, &f.OwnerUserID)
 	if err != nil {
 		return File{}, notFound(err)
 	}
@@ -101,9 +101,10 @@ type ListOptions struct {
 	// Deleted lists only deleted (restorable) files instead of live ones.
 	Deleted bool
 	// Query matches a case-insensitive substring of the name.
-	Query  string
-	Limit  int
-	Offset int
+	Query       string
+	OwnerUserID string
+	Limit       int
+	Offset      int
 }
 
 // List returns files, most recently updated first.
@@ -126,6 +127,13 @@ func (s *Service) List(ctx context.Context, opts ListOptions) ([]File, error) {
 	if opts.Query != "" {
 		args = append(args, "%"+strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(opts.Query)+"%")
 		where = append(where, fmt.Sprintf("f.name ILIKE $%d", len(args)))
+	}
+	if opts.OwnerUserID != "" {
+		if _, err := uuid.Parse(opts.OwnerUserID); err != nil {
+			return nil, fmt.Errorf("%w: owner_user_id must be a UUID", ErrInvalid)
+		}
+		args = append(args, opts.OwnerUserID)
+		where = append(where, fmt.Sprintf("f.owner_user_id = $%d", len(args)))
 	}
 	args = append(args, opts.Limit, opts.Offset)
 	query := `SELECT ` + fileColumns + fileFrom + ` WHERE ` + strings.Join(where, " AND ") +
@@ -233,16 +241,39 @@ type Stats struct {
 }
 
 func (s *Service) Stats(ctx context.Context) (Stats, error) {
+	return s.StatsForOwner(ctx, "")
+}
+
+func (s *Service) StatsForOwner(ctx context.Context, ownerUserID string) (Stats, error) {
 	var st Stats
+	if ownerUserID == "" {
+		err := s.db.QueryRow(ctx, `SELECT
+			count(*) FILTER (WHERE f.deleted_at IS NULL),
+			COALESCE(sum(v.size) FILTER (WHERE f.deleted_at IS NULL), 0),
+			count(*) FILTER (WHERE f.deleted_at IS NOT NULL),
+			count(DISTINCT f.namespace) FILTER (WHERE f.deleted_at IS NULL)`+fileFrom).Scan(&st.Files, &st.Bytes, &st.DeletedFiles, &st.Namespaces)
+		if err != nil {
+			return st, err
+		}
+		err = s.db.QueryRow(ctx, `SELECT COALESCE(sum(size), 0) FROM (SELECT DISTINCT ON (blob_key) blob_key, size FROM versions) b`).Scan(&st.StoredBytes)
+		return st, err
+	}
+	if _, err := uuid.Parse(ownerUserID); err != nil {
+		return st, fmt.Errorf("%w: owner_user_id must be a UUID", ErrInvalid)
+	}
 	err := s.db.QueryRow(ctx, `SELECT
 		count(*) FILTER (WHERE f.deleted_at IS NULL),
 		COALESCE(sum(v.size) FILTER (WHERE f.deleted_at IS NULL), 0),
 		count(*) FILTER (WHERE f.deleted_at IS NOT NULL),
-		count(DISTINCT f.namespace) FILTER (WHERE f.deleted_at IS NULL)`+fileFrom).Scan(&st.Files, &st.Bytes, &st.DeletedFiles, &st.Namespaces)
+		count(DISTINCT f.namespace) FILTER (WHERE f.deleted_at IS NULL)`+fileFrom+` WHERE f.owner_user_id = $1`, ownerUserID).Scan(&st.Files, &st.Bytes, &st.DeletedFiles, &st.Namespaces)
 	if err != nil {
 		return st, err
 	}
-	err = s.db.QueryRow(ctx, `SELECT COALESCE(sum(size), 0) FROM (SELECT DISTINCT ON (blob_key) blob_key, size FROM versions) b`).Scan(&st.StoredBytes)
+	err = s.db.QueryRow(ctx, `SELECT COALESCE(sum(size), 0) FROM (
+		SELECT DISTINCT ON (v.blob_key) v.blob_key, v.size
+		FROM versions v JOIN files f ON f.id = v.file_id
+		WHERE f.owner_user_id = $1
+	) b`, ownerUserID).Scan(&st.StoredBytes)
 	return st, err
 }
 

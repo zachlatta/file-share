@@ -311,8 +311,28 @@ still destroys the bytes. `-limit` counts moved objects, so bad objects never st
 | `SOURCE_COMMIT` | `dev` | Version on `/healthz` (Coolify sets it) |
 | `HCA_CLIENT_ID`, `HCA_CLIENT_SECRET` | unset (email restriction off) | Hack Club Auth app credentials; its redirect URI must be `PUBLIC_URL/oauth/callback` |
 | `HCA_URL` | `https://auth.hackclub.com` | Hack Club Auth origin |
-| `ADMIN_TOKEN` | unset (dashboard off) | 24+ chars, different from `MCP_SECRET`; unlocks `/admin` |
+| `ADMIN_TOKEN` | unset (dashboard off in single-user mode) | 24+ chars, different from `MCP_SECRET`; unlocks `/admin` as root admin |
 | `CLIENT_IP_HEADER` | unset (socket address) | Trusted proxy header with the visitor IP, e.g. `CF-Connecting-IP` behind Cloudflare. Only set it if the origin can't be reached except through that proxy, since anyone else can forge it |
+| `SINGLE_USER_MODE` | `true` | Restricts the instance to a single owner (`MCP_SECRET` / `ADMIN_TOKEN` only). Set `false` to enable multi-user mode |
+| `SUPER_USER_EMAIL` | unset (required when `SINGLE_USER_MODE=false`) | Email address bootstrapped as the sole `super_admin` in multi-user mode |
+
+### Multi-user mode
+
+By default (`SINGLE_USER_MODE=true`), an instance serves a single owner via `MCP_SECRET` and
+(optionally) `ADMIN_TOKEN`. Set `SINGLE_USER_MODE=false` and `SUPER_USER_EMAIL=you@example.com`
+to enable multi-user mode:
+
+- **Roles:** `super_admin` (bootstrapped from `SUPER_USER_EMAIL`) can add/manage `admin` and
+  `user` accounts; `admin` can add/manage regular `user` accounts; `user` can upload and manage
+  only their own files and namespaces.
+- **Stateless user tokens:** each user receives an HMAC-signed secret token (`user_secret`)
+  shown once on creation or rotation. Rotating a token or disabling/deleting a user bumps or
+  invalidates their `token_version` / `active` state, revoking their token and OAuth sessions
+  immediately. Users authenticate on `/oauth/authorize` or via `Authorization: Bearer <client>:<token>`.
+- **Management surfaces:** `super_admin` and `admin` users can manage accounts from `/admin`
+  (signing in with `ADMIN_TOKEN` or their own admin user token, held in page memory only) or
+  through the MCP tools `list_users`, `create_user`, `update_user`, `rotate_user_token`, and
+  `delete_user`.
 
 `source_url` uploads refuse private, loopback, link-local and CGNAT/tailnet addresses, so a
 public file can never be made from something only the server can reach.

@@ -136,6 +136,24 @@ var migrations = []string{
 	cleaned_at timestamptz
  );`,
 	`ALTER TABLE upload_links ADD COLUMN content_type text NOT NULL DEFAULT '';`,
+	// Multi-user support: users with roles (super_admin, admin, user) and
+	// token_version for instant stateless token revocation, plus optional
+	// file/upload-link ownership.
+	`CREATE TABLE users (
+		id uuid PRIMARY KEY,
+		email text NOT NULL,
+		name text NOT NULL DEFAULT '',
+		role text NOT NULL CHECK (role IN ('super_admin', 'admin', 'user')),
+		token_version integer NOT NULL DEFAULT 1,
+		active boolean NOT NULL DEFAULT true,
+		created_at timestamptz NOT NULL,
+		updated_at timestamptz NOT NULL,
+		created_by text NOT NULL DEFAULT ''
+	);
+	CREATE UNIQUE INDEX users_email_lower ON users (lower(email));
+	ALTER TABLE files ADD COLUMN owner_user_id uuid REFERENCES users (id) ON DELETE SET NULL;
+	ALTER TABLE upload_links ADD COLUMN owner_user_id uuid REFERENCES users (id) ON DELETE SET NULL;
+	CREATE INDEX files_owner ON files (owner_user_id) WHERE owner_user_id IS NOT NULL;`,
 }
 
 func migrate(ctx context.Context, pool *pgxpool.Pool) error {

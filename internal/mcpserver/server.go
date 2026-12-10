@@ -138,7 +138,14 @@ func (s *server) resolve(ctx context.Context, file string, aliases FileAliases, 
 	if ref == "" {
 		return files.File{}, fmt.Errorf("%w: file is required (its ID, URL or namespace/name)", files.ErrInvalid)
 	}
-	return s.files.Resolve(ctx, ref)
+	f, err := s.files.Resolve(ctx, ref)
+	if err != nil {
+		return files.File{}, err
+	}
+	if p := principal(ctx); !p.IsAdmin() && f.OwnerUserID != p.UserID {
+		return files.File{}, files.ErrNotFound
+	}
+	return f, nil
 }
 
 // logRef picks the optional file filter of a log tool, where namespace
@@ -464,6 +471,7 @@ func New(cfg Config) *mcp.Server {
 	add(srv, "get_request_log", "Log of every file served (public or restricted), newest first: time, method, status, the byte range sent (range_start, bytes_sent, size), IP, country, user agent and referrer. Feed polls and podcast players show up here.", readOnly, s.requestLog)
 	add(srv, "get_listening", "Per file, who fetched which parts: requests, listeners (IP plus user agent), full downloads, and coverage, the number of listeners who received each slice of the file. For a constant-bitrate MP3 a slice is the same share of the running time, so this shows which sections of a podcast episode were streamed. A player that downloads the whole episode shows full coverage whether or not it was played.", readOnly, s.listening)
 	add(srv, "get_stats", "Totals (files, bytes, deleted files, namespaces), the retention window, and the upload size limit.", readOnly, s.stats)
+	s.registerUserTools(srv, readOnly, additive, updating, destructive)
 	return srv
 }
 
@@ -536,9 +544,20 @@ func (s *server) upload(ctx context.Context, in UploadInput) (files.File, error)
 	if name == "" {
 		name = suggested
 	}
+	p := principal(ctx)
+	if !p.IsAdmin() && in.Namespace != "" {
+		ok, err := s.files.NamespaceAccessibleBy(ctx, in.Namespace, p.UserID)
+		if err != nil {
+			return files.File{}, err
+		}
+		if !ok {
+			return files.File{}, fmt.Errorf("%w: namespace belongs to another user", files.ErrForbidden)
+		}
+	}
 	f, err := s.files.Upload(ctx, files.UploadInput{
 		Namespace: in.Namespace, Name: name, ContentType: contentType, Body: body, Size: size,
 		Password: in.Password, AllowedEmails: in.AllowedEmails, Client: client(ctx), ExpiresAt: expiry,
+		OwnerUserID: p.UserID,
 	})
 	if errors.Is(err, files.ErrExists) {
 		return files.File{}, fmt.Errorf("%w. Choose a new name, or call get_file and replace_file with file and expected_version to replace it", err)
@@ -618,10 +637,20 @@ func (s *server) uploadURL(ctx context.Context, in UploadURLInput) (uploadURLOut
 	if err != nil {
 		return uploadURLOutput{}, err
 	}
+	p := principal(ctx)
+	if !p.IsAdmin() && in.Namespace != "" {
+		ok, err := s.files.NamespaceAccessibleBy(ctx, in.Namespace, p.UserID)
+		if err != nil {
+			return uploadURLOutput{}, err
+		}
+		if !ok {
+			return uploadURLOutput{}, fmt.Errorf("%w: namespace belongs to another user", files.ErrForbidden)
+		}
+	}
 	ttl := time.Duration(clamp(in.ExpiresMinutes, 60, 1440)) * time.Minute
 	link := files.UploadLinkInput{
 		Namespace: in.Namespace, Name: in.Name, Password: in.Password, AllowedEmails: in.AllowedEmails,
-		Client: client(ctx), ExpiresAt: time.Now().Add(ttl), ExpectedVersion: in.ExpectedVersion, FileExpiresAt: expiry,
+		Client: client(ctx), OwnerUserID: p.UserID, ExpiresAt: time.Now().Add(ttl), ExpectedVersion: in.ExpectedVersion, FileExpiresAt: expiry,
 		ContentType: in.ContentType,
 	}
 	restricted := in.Password != "" || len(in.AllowedEmails) > 0
@@ -633,6 +662,9 @@ func (s *server) uploadURL(ctx context.Context, in UploadURLInput) (uploadURLOut
 		f, err := s.files.Resolve(ctx, ref)
 		if err != nil {
 			return uploadURLOutput{}, err
+		}
+		if !p.IsAdmin() && f.OwnerUserID != p.UserID {
+			return uploadURLOutput{}, files.ErrNotFound
 		}
 		link.FileID = f.ID
 		restricted = f.Restricted()
@@ -714,7 +746,11 @@ func (s *server) list(ctx context.Context, in ListInput) (listOutput, error) {
 	if err != nil {
 		return listOutput{}, err
 	}
-	list, err := s.files.List(ctx, files.ListOptions{Namespace: in.Namespace, Query: query, Deleted: in.Deleted, Limit: in.Limit, Offset: in.Offset})
+	opts := files.ListOptions{Namespace: in.Namespace, Query: query, Deleted: in.Deleted, Limit: in.Limit, Offset: in.Offset}
+	if p := principal(ctx); !p.IsAdmin() {
+		opts.OwnerUserID = p.UserID
+	}
+	list, err := s.files.List(ctx, opts)
 	if list == nil {
 		list = []files.File{}
 	}
@@ -771,6 +807,9 @@ func (s *server) setAllowedEmails(ctx context.Context, in EmailsInput) (files.Fi
 
 func (s *server) accessLog(ctx context.Context, in AccessLogInput) (accessLogOutput, error) {
 	q := files.AccessQuery{Event: in.Event, Search: in.Search, Before: in.Before, Limit: in.Limit}
+	if p := principal(ctx); !p.IsAdmin() {
+		q.OwnerUserID = p.UserID
+	}
 	refs, err := in.NameAlias.refs(in.File, in.FileAliases)
 	if err != nil {
 		return accessLogOutput{}, err
@@ -823,8 +862,12 @@ func (s *server) requestLog(ctx context.Context, in RequestLogInput) (requestLog
 	if err != nil {
 		return requestLogOutput{}, err
 	}
-	reqs, err := s.files.ListRequests(ctx, files.RequestQuery{FileID: id, Namespace: logNamespace(in.Namespace, in.Name),
-		Search: in.Search, Since: since, Before: in.Before, Limit: in.Limit})
+	rq := files.RequestQuery{FileID: id, Namespace: logNamespace(in.Namespace, in.Name),
+		Search: in.Search, Since: since, Before: in.Before, Limit: in.Limit}
+	if p := principal(ctx); !p.IsAdmin() {
+		rq.OwnerUserID = p.UserID
+	}
+	reqs, err := s.files.ListRequests(ctx, rq)
 	if reqs == nil {
 		reqs = []files.FileRequest{}
 	}
@@ -844,8 +887,12 @@ func (s *server) listening(ctx context.Context, in ListeningInput) (listeningOut
 	if err != nil {
 		return listeningOutput{}, err
 	}
-	list, err := s.files.Listening(ctx, files.ListeningQuery{FileID: id, Namespace: logNamespace(in.Namespace, in.Name),
-		Since: since, Buckets: in.Buckets})
+	lq := files.ListeningQuery{FileID: id, Namespace: logNamespace(in.Namespace, in.Name),
+		Since: since, Buckets: in.Buckets}
+	if p := principal(ctx); !p.IsAdmin() {
+		lq.OwnerUserID = p.UserID
+	}
+	list, err := s.files.Listening(ctx, lq)
 	if list == nil {
 		list = []files.FileListening{}
 	}
@@ -867,7 +914,11 @@ func (s *server) purge(ctx context.Context, in PurgeInput) (okOutput, error) {
 }
 
 func (s *server) stats(ctx context.Context, _ Empty) (statsOutput, error) {
-	st, err := s.files.Stats(ctx)
+	var ownerID string
+	if p := principal(ctx); !p.IsAdmin() {
+		ownerID = p.UserID
+	}
+	st, err := s.files.StatsForOwner(ctx, ownerID)
 	return statsOutput{Stats: st, RetentionDays: int(s.files.Retention().Hours() / 24), MaxUploadBytes: s.files.MaxBytes(), BaseURL: s.files.BaseURL()}, err
 }
 

@@ -41,6 +41,7 @@ type UploadLinkInput struct {
 	// the upload request says. Empty detects it from the name and bytes.
 	ContentType string
 	Client      string
+	OwnerUserID string
 	ExpiresAt   time.Time
 }
 
@@ -126,9 +127,9 @@ func (s *Service) CreateUploadLink(ctx context.Context, in UploadLinkInput) (Upl
 			link.URL = s.URLFor(link.Namespace, link.Name)
 		}
 	}
-	_, err = s.db.Exec(ctx, `INSERT INTO upload_links (id, namespace, name, file_id, password_hash, allowed_emails, client, created_at, expires_at, expected_version, file_expires_at, content_type)
-		VALUES ($1, NULLIF($2, '')::uuid, $3, NULLIF($4, '')::uuid, NULLIF($5, ''), $6, $7, $8, $9, $10, $11, $12)`,
-		link.ID, link.Namespace, link.Name, link.FileID, hash, append([]string{}, emails...), in.Client, s.nowUTC(), link.ExpiresAt, in.ExpectedVersion, in.FileExpiresAt, contentType)
+	_, err = s.db.Exec(ctx, `INSERT INTO upload_links (id, namespace, name, file_id, password_hash, allowed_emails, client, created_at, expires_at, expected_version, file_expires_at, content_type, owner_user_id)
+		VALUES ($1, NULLIF($2, '')::uuid, $3, NULLIF($4, '')::uuid, NULLIF($5, ''), $6, $7, $8, $9, $10, $11, $12, NULLIF($13, '')::uuid)`,
+		link.ID, link.Namespace, link.Name, link.FileID, hash, append([]string{}, emails...), in.Client, s.nowUTC(), link.ExpiresAt, in.ExpectedVersion, in.FileExpiresAt, contentType, in.OwnerUserID)
 	if err != nil {
 		return UploadLink{}, err
 	}
@@ -229,14 +230,14 @@ func (s *Service) UploadWithLink(ctx context.Context, id string, in LinkUpload) 
 	if err != nil {
 		return File{}, err
 	}
-	var ns, name, fileID, hash, client, contentType string
+	var ns, name, fileID, hash, client, contentType, ownerUserID string
 	var emails []string
 	var expected int
 	var fileExpiresAt *time.Time
 	err = s.db.QueryRow(ctx, `UPDATE upload_links SET used_at = $2
 		WHERE id = $1 AND result_file_id IS NULL AND (used_at IS NULL OR used_at <= $3) AND (expires_at > $2 OR $4)
-		RETURNING COALESCE(namespace::text, ''), name, COALESCE(file_id::text, ''), COALESCE(password_hash, ''), allowed_emails, client, expected_version, file_expires_at, content_type`,
-		id, now, staleCutoff, active).Scan(&ns, &name, &fileID, &hash, &emails, &client, &expected, &fileExpiresAt, &contentType)
+		RETURNING COALESCE(namespace::text, ''), name, COALESCE(file_id::text, ''), COALESCE(password_hash, ''), allowed_emails, client, expected_version, file_expires_at, content_type, COALESCE(owner_user_id::text, '')`,
+		id, now, staleCutoff, active).Scan(&ns, &name, &fileID, &hash, &emails, &client, &expected, &fileExpiresAt, &contentType, &ownerUserID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		_, err = s.UploadLink(ctx, id)
 		if err == nil {
@@ -260,7 +261,7 @@ func (s *Service) UploadWithLink(ctx context.Context, id string, in LinkUpload) 
 		if name == "" {
 			name = in.Name
 		}
-		f, err = s.upload(ctx, UploadInput{Namespace: ns, Name: name, ContentType: in.ContentType, Body: in.Body, Size: in.Size, AllowedEmails: emails, Client: client, ExpiresAt: fileExpiresAt}, hash)
+		f, err = s.upload(ctx, UploadInput{Namespace: ns, Name: name, ContentType: in.ContentType, Body: in.Body, Size: in.Size, AllowedEmails: emails, Client: client, ExpiresAt: fileExpiresAt, OwnerUserID: ownerUserID}, hash)
 	}
 	if err != nil {
 		if _, releaseErr := s.db.Exec(context.WithoutCancel(ctx), `UPDATE upload_links SET used_at = NULL WHERE id = $1 AND result_file_id IS NULL`, id); releaseErr != nil {

@@ -36,23 +36,58 @@ const (
 	maxClientName = 64
 )
 
+// UserRecord is the minimal user state auth checks when verifying a user token.
+type UserRecord struct {
+	ID           string
+	Email        string
+	Role         string
+	TokenVersion int
+	Active       bool
+}
+
+// UserLookup resolves a user by ID for multi-user token verification.
+type UserLookup func(ctx context.Context, userID string) (UserRecord, error)
+
+// Principal identifies the authenticated caller on MCP, API, and admin routes.
+type Principal struct {
+	UserID string
+	Email  string
+	Role   string
+	IsRoot bool
+}
+
+func (p Principal) IsAdmin() bool {
+	return p.IsRoot || p.Role == "super_admin" || p.Role == "admin"
+}
+
+func (p Principal) IsSuperAdmin() bool {
+	return p.IsRoot || p.Role == "super_admin"
+}
+
 type Config struct {
 	// Secret is the pre-shared token typed on the authorize page and used as
 	// the HMAC key for every signed credential.
 	Secret string
 	// BaseURL is the public origin, e.g. https://files.zachlatta.com.
 	BaseURL string
-	Now     func() time.Time
-	Logger  *slog.Logger
+	// SingleUserMode disables user_secret tokens and restricts auth to the
+	// root MCP_SECRET.
+	SingleUserMode bool
+	// LookupUser resolves a user record by ID in multi-user mode.
+	LookupUser UserLookup
+	Now        func() time.Time
+	Logger     *slog.Logger
 }
 
 type Service struct {
-	secret   []byte
-	baseURL  string
-	now      func() time.Time
-	logger   *slog.Logger
-	mu       sync.Mutex
-	consumed map[string]int64
+	secret         []byte
+	baseURL        string
+	singleUserMode bool
+	lookupUser     UserLookup
+	now            func() time.Time
+	logger         *slog.Logger
+	mu             sync.Mutex
+	consumed       map[string]int64
 }
 
 type signedPayload struct {
@@ -68,6 +103,8 @@ type signedPayload struct {
 	Version      int      `json:"version,omitempty"`
 	Next         string   `json:"next,omitempty"`
 	Email        string   `json:"email,omitempty"`
+	UserID       string   `json:"user_id,omitempty"`
+	TokenVersion int      `json:"token_version,omitempty"`
 	LinkID       string   `json:"link_id,omitempty"`
 	Nonce        string   `json:"nonce,omitempty"`
 	Exp          int64    `json:"exp,omitempty"`
@@ -82,13 +119,17 @@ func NewService(cfg Config) *Service {
 		cfg.Logger = slog.Default()
 	}
 	return &Service{
-		secret:   []byte(cfg.Secret),
-		baseURL:  strings.TrimRight(cfg.BaseURL, "/"),
-		now:      cfg.Now,
-		logger:   cfg.Logger.With("component", "auth"),
-		consumed: map[string]int64{},
+		secret:         []byte(cfg.Secret),
+		baseURL:        strings.TrimRight(cfg.BaseURL, "/"),
+		singleUserMode: cfg.SingleUserMode,
+		lookupUser:     cfg.LookupUser,
+		now:            cfg.Now,
+		logger:         cfg.Logger.With("component", "auth"),
+		consumed:       map[string]int64{},
 	}
 }
+
+func (s *Service) SingleUserMode() bool { return s.singleUserMode || s.lookupUser == nil }
 
 // CheckSecret reports whether value is the configured secret, in constant time.
 func (s *Service) CheckSecret(value string) bool {
@@ -231,10 +272,18 @@ func (s *Service) authorize(w http.ResponseWriter, r *http.Request) {
 		oauthError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	var userID string
+	var tokenVersion int
 	if !s.CheckSecret(f.Get("secret_token")) {
-		s.logger.WarnContext(r.Context(), "authorization rejected", "reason", "invalid_secret")
-		renderAuthorize(w, http.StatusUnauthorized, authorizeData{Fields: f, Error: "That secret token is not valid."})
-		return
+		p, ok := s.VerifyUserSecret(r.Context(), f.Get("secret_token"))
+		if !ok {
+			s.logger.WarnContext(r.Context(), "authorization rejected", "reason", "invalid_secret")
+			renderAuthorize(w, http.StatusUnauthorized, authorizeData{Fields: f, Error: "That secret token is not valid."})
+			return
+		}
+		var raw signedPayload
+		_ = s.verify(f.Get("secret_token"), "user_secret", &raw)
+		userID, tokenVersion = p.UserID, raw.TokenVersion
 	}
 	clientName, ok := ValidateClientName(f.Get("client_name"))
 	if !ok {
@@ -252,7 +301,7 @@ func (s *Service) authorize(w http.ResponseWriter, r *http.Request) {
 	}
 	code, err := s.sign(signedPayload{
 		Type: "code", ClientID: clientID, ClientName: clientName, RedirectURI: redirectURI,
-		Challenge: challenge, Scope: scope, Nonce: nonce(),
+		Challenge: challenge, Scope: scope, UserID: userID, TokenVersion: tokenVersion, Nonce: nonce(),
 		Exp: s.now().Add(codeTTL).Unix(), Iat: s.now().Unix(),
 	})
 	if err != nil {
@@ -311,7 +360,13 @@ func (s *Service) tokenFromCode(w http.ResponseWriter, r *http.Request) {
 		oauthError(w, http.StatusBadRequest, "invalid_grant", "authorization code already used")
 		return
 	}
-	s.writeTokens(w, r, code.ClientID, code.ClientName)
+	if code.UserID != "" {
+		if _, ok := s.resolveUser(r.Context(), code.UserID, code.TokenVersion); !ok {
+			oauthError(w, http.StatusBadRequest, "invalid_grant", "user account is no longer active")
+			return
+		}
+	}
+	s.writeTokens(w, r, code.ClientID, code.ClientName, code.UserID, code.TokenVersion)
 }
 
 func (s *Service) tokenFromRefresh(w http.ResponseWriter, r *http.Request) {
@@ -328,13 +383,19 @@ func (s *Service) tokenFromRefresh(w http.ResponseWriter, r *http.Request) {
 		oauthError(w, http.StatusBadRequest, "invalid_grant", "client_id mismatch")
 		return
 	}
-	s.writeTokens(w, r, refresh.ClientID, refresh.ClientName)
+	if refresh.UserID != "" {
+		if _, ok := s.resolveUser(r.Context(), refresh.UserID, refresh.TokenVersion); !ok {
+			oauthError(w, http.StatusBadRequest, "invalid_grant", "refresh token revoked")
+			return
+		}
+	}
+	s.writeTokens(w, r, refresh.ClientID, refresh.ClientName, refresh.UserID, refresh.TokenVersion)
 }
 
-func (s *Service) writeTokens(w http.ResponseWriter, r *http.Request, clientID, clientName string) {
+func (s *Service) writeTokens(w http.ResponseWriter, r *http.Request, clientID, clientName, userID string, tokenVersion int) {
 	now := s.now()
-	access, err1 := s.sign(signedPayload{Type: "access", ClientID: clientID, ClientName: clientName, Scope: scope, Nonce: nonce(), Exp: now.Add(accessTTL).Unix(), Iat: now.Unix()})
-	refresh, err2 := s.sign(signedPayload{Type: "refresh", ClientID: clientID, ClientName: clientName, Scope: scope, Nonce: nonce(), Exp: now.Add(refreshTTL).Unix(), Iat: now.Unix()})
+	access, err1 := s.sign(signedPayload{Type: "access", ClientID: clientID, ClientName: clientName, Scope: scope, UserID: userID, TokenVersion: tokenVersion, Nonce: nonce(), Exp: now.Add(accessTTL).Unix(), Iat: now.Unix()})
+	refresh, err2 := s.sign(signedPayload{Type: "refresh", ClientID: clientID, ClientName: clientName, Scope: scope, UserID: userID, TokenVersion: tokenVersion, Nonce: nonce(), Exp: now.Add(refreshTTL).Unix(), Iat: now.Unix()})
 	if err := errors.Join(err1, err2); err != nil {
 		http.Error(w, "could not issue tokens", http.StatusInternalServerError)
 		return
@@ -350,17 +411,29 @@ func (s *Service) writeTokens(w http.ResponseWriter, r *http.Request, clientID, 
 }
 
 // RequireBearer protects the MCP endpoint. It takes OAuth access tokens
-// from MCP clients, and the static "<client_name>:<secret>" bearer so scripts
-// can call tools without running the OAuth flow.
+// from MCP clients, and the static "<client_name>:<secret>" bearer (root
+// MCP_SECRET or a user secret in multi-user mode) so scripts can call tools
+// without running the OAuth flow.
 func (s *Service) RequireBearer(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token, ok := bearer(r)
 		var claims signedPayload
+		var principal Principal
 		if ok {
-			if name, valid := s.staticClient(token); valid {
+			if name, p, valid := s.staticClient(r.Context(), token); valid {
 				claims.ClientName = name
+				principal = p
 			} else if err := s.verify(token, "access", &claims); err != nil || s.now().Unix() > claims.Exp {
 				ok = false
+			} else if claims.UserID != "" {
+				p, valid := s.resolveUser(r.Context(), claims.UserID, claims.TokenVersion)
+				if !valid {
+					ok = false
+				} else {
+					principal = p
+				}
+			} else {
+				principal = Principal{IsRoot: true, Role: "super_admin"}
 			}
 		}
 		if !ok {
@@ -368,7 +441,9 @@ func (s *Service) RequireBearer(next http.Handler) http.Handler {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(WithClientName(r.Context(), claims.ClientName)))
+		ctx := WithClientName(r.Context(), claims.ClientName)
+		ctx = WithPrincipal(ctx, principal)
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
@@ -378,8 +453,10 @@ func (s *Service) RequireBearer(next http.Handler) http.Handler {
 func (s *Service) RequireStaticBearer(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		credential, ok := bearer(r)
-		if name, valid := s.staticClient(credential); ok && valid {
-			next.ServeHTTP(w, r.WithContext(WithClientName(r.Context(), name)))
+		if name, principal, valid := s.staticClient(r.Context(), credential); ok && valid {
+			ctx := WithClientName(r.Context(), name)
+			ctx = WithPrincipal(ctx, principal)
+			next.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
 		w.Header().Set("WWW-Authenticate", `Bearer realm="file-share", error="invalid_token"`)
@@ -388,14 +465,63 @@ func (s *Service) RequireStaticBearer(next http.Handler) http.Handler {
 }
 
 // staticClient checks a "<client_name>:<secret>" credential and returns the
-// client name.
-func (s *Service) staticClient(credential string) (string, bool) {
+// client name and authenticated principal.
+func (s *Service) staticClient(ctx context.Context, credential string) (string, Principal, bool) {
 	name, token, found := strings.Cut(credential, ":")
 	if !found {
-		return "", false
+		return "", Principal{}, false
 	}
 	clean, valid := ValidateClientName(name)
-	return clean, valid && s.CheckSecret(token)
+	if !valid {
+		return "", Principal{}, false
+	}
+	if s.CheckSecret(token) {
+		return clean, Principal{IsRoot: true, Role: "super_admin"}, true
+	}
+	if p, ok := s.VerifyUserSecret(ctx, token); ok {
+		return clean, p, true
+	}
+	return "", Principal{}, false
+}
+
+// SignUserSecret mints a stateless HMAC-signed secret token for a user,
+// bound to their current token_version.
+func (s *Service) SignUserSecret(userID, email string, tokenVersion int) (string, error) {
+	if userID == "" || tokenVersion < 1 {
+		return "", errors.New("invalid user token parameters")
+	}
+	return s.sign(signedPayload{
+		Type:         "user_secret",
+		UserID:       userID,
+		Email:        email,
+		TokenVersion: tokenVersion,
+		Nonce:        nonce(),
+		Iat:          s.now().Unix(),
+	})
+}
+
+// VerifyUserSecret verifies a user_secret token in multi-user mode and checks
+// that the user is still active with a matching token_version.
+func (s *Service) VerifyUserSecret(ctx context.Context, token string) (Principal, bool) {
+	if s.singleUserMode || s.lookupUser == nil || token == "" {
+		return Principal{}, false
+	}
+	var p signedPayload
+	if err := s.verify(token, "user_secret", &p); err != nil {
+		return Principal{}, false
+	}
+	return s.resolveUser(ctx, p.UserID, p.TokenVersion)
+}
+
+func (s *Service) resolveUser(ctx context.Context, userID string, tokenVersion int) (Principal, bool) {
+	if s.singleUserMode || s.lookupUser == nil || userID == "" || tokenVersion < 1 {
+		return Principal{}, false
+	}
+	u, err := s.lookupUser(ctx, userID)
+	if err != nil || !u.Active || u.TokenVersion != tokenVersion {
+		return Principal{}, false
+	}
+	return Principal{UserID: u.ID, Email: u.Email, Role: u.Role}, true
 }
 
 // SignUpload signs a URL token for the single-use upload link linkID, so an
@@ -635,6 +761,7 @@ func (s *Service) consume(code string, exp int64) bool {
 func nonce() string { return rand.Text() }
 
 type clientNameKey struct{}
+type principalKey struct{}
 
 func WithClientName(ctx context.Context, name string) context.Context {
 	return context.WithValue(ctx, clientNameKey{}, name)
@@ -644,6 +771,15 @@ func WithClientName(ctx context.Context, name string) context.Context {
 func ClientName(ctx context.Context) string {
 	name, _ := ctx.Value(clientNameKey{}).(string)
 	return name
+}
+
+func WithPrincipal(ctx context.Context, p Principal) context.Context {
+	return context.WithValue(ctx, principalKey{}, p)
+}
+
+func PrincipalFromContext(ctx context.Context) (Principal, bool) {
+	p, ok := ctx.Value(principalKey{}).(Principal)
+	return p, ok
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

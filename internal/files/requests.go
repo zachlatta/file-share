@@ -68,8 +68,9 @@ type RequestQuery struct {
 	Search string
 	Since  time.Time
 	// Before returns only requests with a smaller ID, for paging.
-	Before int64
-	Limit  int
+	Before      int64
+	Limit       int
+	OwnerUserID string
 }
 
 func (q RequestQuery) where() (string, []any, error) {
@@ -96,6 +97,12 @@ func (q RequestQuery) where() (string, []any, error) {
 	}
 	if q.Before > 0 {
 		add("id < $%d", q.Before)
+	}
+	if q.OwnerUserID != "" {
+		if _, err := uuid.Parse(q.OwnerUserID); err != nil {
+			return "", nil, fmt.Errorf("%w: owner_user_id must be a UUID", ErrInvalid)
+		}
+		add("EXISTS (SELECT 1 FROM files WHERE files.id = file_requests.file_id AND files.owner_user_id = $%d)", q.OwnerUserID)
 	}
 	return strings.Join(where, " AND "), args, nil
 }
@@ -132,7 +139,8 @@ type ListeningQuery struct {
 	Since     time.Time
 	// Buckets is how many equal slices of the file Coverage has (default
 	// 100, so each is 1% of the file).
-	Buckets int
+	Buckets     int
+	OwnerUserID string
 }
 
 // FileListening sums up how one file was fetched. A listener is one IP and
@@ -173,7 +181,7 @@ func (s *Service) Listening(ctx context.Context, q ListeningQuery) ([]FileListen
 	if q.Buckets <= 0 || q.Buckets > 1000 {
 		q.Buckets = 100
 	}
-	where, args, err := RequestQuery{FileID: q.FileID, Namespace: q.Namespace, Since: q.Since}.where()
+	where, args, err := RequestQuery{FileID: q.FileID, Namespace: q.Namespace, Since: q.Since, OwnerUserID: q.OwnerUserID}.where()
 	if err != nil {
 		return nil, err
 	}
