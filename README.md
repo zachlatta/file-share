@@ -229,10 +229,16 @@ instead of this API, so they never need the secret.
   sanitized (bluemonday); the page has a strict CSP with no script. Relative links and images
   resolve next to the file. The page goes through the same password, Hack Club sign-in and
   audit checks as the file.
-- HTML is served as an ordinary page, so uploaded sites and maps work fully. A CSP sandbox was
-  tried and dropped, because the opaque origin it creates disables Cache Storage and broke a
-  MapLibre map. This is safe because only the owner can upload, OAuth and the API never use
-  ambient cookies, and password cookies are HttpOnly.
+- In single-user mode (`SINGLE_USER_MODE=true`), HTML is served as an ordinary page so
+  owner-uploaded sites and maps work fully (a CSP sandbox disables Cache Storage and broke a
+  MapLibre map). This is safe because only the owner can upload, OAuth and the API never use
+  ambient cookies, and password cookies are HttpOnly. In multi-user mode
+  (`SINGLE_USER_MODE=false`), active content (`text/html`, `application/xhtml+xml`,
+  `image/svg+xml`, `text/xml`, `application/xml`, and `*+xml`) is served with
+  `Content-Security-Policy: sandbox allow-scripts allow-forms allow-popups` (opaque origin,
+  no `allow-same-origin`) and `Cross-Origin-Opener-Policy: same-origin` unless the file is
+  owned by an active `super_admin` user; files with `NULL` owner (deleted users or root
+  `MCP_SECRET` uploads) also remain sandboxed.
 
 ## Request log and listening
 

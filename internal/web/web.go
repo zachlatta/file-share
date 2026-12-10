@@ -281,6 +281,41 @@ func (h *Handler) access(r *http.Request, f files.File) (via, email string, d de
 	}
 }
 
+// multiUserSandboxCSP isolates active content (HTML, XHTML, SVG, XML) uploaded
+// by non-super-admin users in multi-user mode into an opaque origin (explicitly
+// no allow-same-origin), preventing same-origin fetch of other namespaces'
+// unlocked files or scripting of /oauth/authorize.
+const multiUserSandboxCSP = "sandbox allow-scripts allow-forms allow-popups"
+
+func isActiveContentType(contentType string) bool {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		mediaType = strings.ToLower(strings.TrimSpace(strings.Split(contentType, ";")[0]))
+	}
+	switch mediaType {
+	case "text/html", "application/xhtml+xml", "image/svg+xml", "text/xml", "application/xml":
+		return true
+	}
+	return strings.HasSuffix(mediaType, "+xml")
+}
+
+func (h *Handler) shouldSandbox(ctx context.Context, f files.File, contentType string) bool {
+	if h.auth == nil || h.auth.SingleUserMode() {
+		return false
+	}
+	if !isActiveContentType(contentType) {
+		return false
+	}
+	if f.OwnerUserID == "" {
+		return true
+	}
+	u, err := h.files.GetUser(ctx, f.OwnerUserID)
+	if err != nil {
+		return true
+	}
+	return !(u.Active && u.Role == files.RoleSuperAdmin)
+}
+
 // send streams a version of f, supporting ranges and conditional requests.
 func (h *Handler) send(w http.ResponseWriter, r *http.Request, f files.File, version int) {
 	obj, v, err := h.files.Open(r.Context(), f.ID, version)
@@ -294,6 +329,10 @@ func (h *Handler) send(w http.ResponseWriter, r *http.Request, f files.File, ver
 	header.Set("X-Content-Type-Options", "nosniff")
 	header.Set("ETag", `"`+v.SHA256+`"`)
 	header.Set("Referrer-Policy", "no-referrer")
+	if h.shouldSandbox(r.Context(), f, v.ContentType) {
+		header.Set("Content-Security-Policy", multiUserSandboxCSP)
+		header.Set("Cross-Origin-Opener-Policy", "same-origin")
+	}
 	disposition := "inline"
 	if r.URL.Query().Has("download") {
 		disposition = "attachment"
