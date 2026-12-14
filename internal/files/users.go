@@ -282,3 +282,36 @@ func (s *Service) NamespaceAccessibleBy(ctx context.Context, namespace, ownerUse
 	}
 	return !otherExists, nil
 }
+
+// CheckContentWrite enforces that only a super_admin principal (root included)
+// may change the content of a file owned by a super_admin.
+func (s *Service) CheckContentWrite(ctx context.Context, f File, actorIsSuperAdmin bool) error {
+	if actorIsSuperAdmin || f.OwnerUserID == "" {
+		return nil
+	}
+	u, err := s.GetUser(ctx, f.OwnerUserID)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if u.Role == RoleSuperAdmin {
+		return fmt.Errorf("%w: only a super_admin can change the content of a super_admin's file", ErrForbidden)
+	}
+	return nil
+}
+
+func (s *Service) isSuperAdminActor(ctx context.Context, actorUserID string) (bool, error) {
+	if actorUserID == "" {
+		return true, nil
+	}
+	u, err := s.GetUser(ctx, actorUserID)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return u.Active && u.Role == RoleSuperAdmin, nil
+}

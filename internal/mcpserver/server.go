@@ -572,6 +572,9 @@ func (s *server) replace(ctx context.Context, in ReplaceInput) (files.File, erro
 	if err != nil {
 		return files.File{}, err
 	}
+	if err := s.files.CheckContentWrite(ctx, f, principal(ctx).IsSuperAdmin()); err != nil {
+		return files.File{}, err
+	}
 	body, size, contentType, _, closer, err := s.content(ctx, in.ContentInput)
 	if err != nil {
 		return files.File{}, err
@@ -667,6 +670,9 @@ func (s *server) uploadURL(ctx context.Context, in UploadURLInput) (uploadURLOut
 		}
 		if !p.IsAdmin() && f.OwnerUserID != p.UserID {
 			return uploadURLOutput{}, files.ErrNotFound
+		}
+		if err := s.files.CheckContentWrite(ctx, f, p.IsSuperAdmin()); err != nil {
+			return uploadURLOutput{}, err
 		}
 		link.FileID = f.ID
 		restricted = f.Restricted()
@@ -777,7 +783,12 @@ func (s *server) withFile(ctx context.Context, file string, aliases FileAliases,
 }
 
 func (s *server) rollback(ctx context.Context, in RollbackInput) (files.File, error) {
-	return s.withFile(ctx, in.File, in.FileAliases, in.NameAlias, func(f files.File) (files.File, error) { return s.files.Rollback(ctx, f.ID, in.Version, client(ctx)) })
+	return s.withFile(ctx, in.File, in.FileAliases, in.NameAlias, func(f files.File) (files.File, error) {
+		if err := s.files.CheckContentWrite(ctx, f, principal(ctx).IsSuperAdmin()); err != nil {
+			return files.File{}, err
+		}
+		return s.files.Rollback(ctx, f.ID, in.Version, client(ctx))
+	})
 }
 
 func (s *server) rename(ctx context.Context, in RenameInput) (files.File, error) {

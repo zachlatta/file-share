@@ -273,3 +273,69 @@ func TestMCPUploadInvalidContentTypeAndSourceURL(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPAdminCannotReplaceSuperAdminFile(t *testing.T) {
+	ts, svc, authSvc := setupHTTPMCP(t, false)
+	ctx := context.Background()
+
+	super, err := svc.EnsureSuperAdmin(ctx, "super@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin, err := svc.CreateUser(ctx, files.CreateUserInput{Email: "admin@example.com", Role: files.RoleAdmin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	superTok, err := authSvc.SignUserSecret(super.ID, string(super.Role), super.TokenVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminTok, err := authSvc.SignUserSecret(admin.ID, string(admin.Role), admin.TokenVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origBody := "<html>original</html>"
+	f, err := svc.Upload(ctx, files.UploadInput{
+		Name: "deck.html", ContentType: "text/html", Body: strings.NewReader(origBody), Size: int64(len(origBody)), OwnerUserID: super.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const wantMsg = "only a super_admin can change the content of a super_admin's file"
+
+	// Admin replace_file must fail with forbidden message.
+	status, rpc := callHTTPMCP(t, ts.URL, "cli:"+adminTok, "replace_file", map[string]any{
+		"file":         f.ID,
+		"content_text": "<html>pwned</html>",
+		"content_type": "text/html",
+	})
+	if status != http.StatusOK || !rpc.Result.IsError || !strings.Contains(rpc.Result.Content[0].Text, wantMsg) {
+		t.Fatalf("admin replace_file: status=%d rpc=%+v", status, rpc)
+	}
+
+	// Admin create_upload_url with file must fail with forbidden message.
+	status, rpc = callHTTPMCP(t, ts.URL, "cli:"+adminTok, "create_upload_url", map[string]any{
+		"file": f.ID,
+	})
+	if status != http.StatusOK || !rpc.Result.IsError || !strings.Contains(rpc.Result.Content[0].Text, wantMsg) {
+		t.Fatalf("admin create_upload_url with file: status=%d rpc=%+v", status, rpc)
+	}
+
+	// Super_admin replace_file and create_upload_url still work.
+	status, rpc = callHTTPMCP(t, ts.URL, "cli:"+superTok, "replace_file", map[string]any{
+		"file":         f.ID,
+		"content_text": "<html>updated</html>",
+		"content_type": "text/html",
+	})
+	if status != http.StatusOK || rpc.Result.IsError {
+		t.Fatalf("super_admin replace_file: status=%d rpc=%+v", status, rpc)
+	}
+	status, rpc = callHTTPMCP(t, ts.URL, "cli:"+superTok, "create_upload_url", map[string]any{
+		"file": f.ID,
+	})
+	if status != http.StatusOK || rpc.Result.IsError {
+		t.Fatalf("super_admin create_upload_url: status=%d rpc=%+v", status, rpc)
+	}
+}

@@ -284,3 +284,121 @@ func TestMultiUserRawUploadInvalidContentType(t *testing.T) {
 		t.Fatalf("GET CSP = %q, want %q", got, multiUserSandboxCSP)
 	}
 }
+
+func TestAdminCannotReplaceSuperAdminFile(t *testing.T) {
+	mux, svc, authSvc := newMultiUserHandler(t, false, "admin-token-0123456789abcdefghij")
+	ctx := context.Background()
+
+	super, err := svc.EnsureSuperAdmin(ctx, "super@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin, err := svc.CreateUser(ctx, files.CreateUserInput{Email: "admin@example.com", Role: files.RoleAdmin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	superTok, err := authSvc.SignUserSecret(super.ID, string(super.Role), super.TokenVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminTok, err := authSvc.SignUserSecret(admin.ID, string(admin.Role), admin.TokenVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origBody := "<html>original</html>"
+	f, err := svc.Upload(ctx, files.UploadInput{
+		Name: "deck.html", ContentType: "text/html", Body: strings.NewReader(origBody), Size: int64(len(origBody)), OwnerUserID: super.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const wantMsg = "only a super_admin can change the content of a super_admin's file"
+
+	// 1. Admin PUT /api/files/{id}/content must return 403.
+	req := httptest.NewRequest(http.MethodPut, "/api/files/"+f.ID+"/content", strings.NewReader("<html>pwned</html>"))
+	req.Header.Set("Authorization", "Bearer cli:"+adminTok)
+	req.Header.Set("Content-Type", "text/html")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), wantMsg) {
+		t.Fatalf("admin PUT content: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Signed upload grant created by a non-super_admin (e.g. before owner was promoted) must return 403 on completion.
+	promoted, err := svc.CreateUser(ctx, files.CreateUserInput{Email: "promoted@example.com", Role: files.RoleUser})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pf, err := svc.Upload(ctx, files.UploadInput{
+		Name: "promoted.html", ContentType: "text/html", Body: strings.NewReader(origBody), Size: int64(len(origBody)), OwnerUserID: promoted.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	link, err := svc.CreateUploadLink(ctx, files.UploadLinkInput{
+		FileID: pf.ID, OwnerUserID: admin.ID, ExpiresAt: time.Now().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.EnsureSuperAdmin(ctx, "promoted@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	uploadTok := authSvc.SignUpload(link.ID, time.Hour)
+	upReq := httptest.NewRequest(http.MethodPut, "/upload/"+uploadTok, strings.NewReader("<html>pwned-via-link</html>"))
+	upReq.Header.Set("Content-Type", "text/html")
+	upRec := httptest.NewRecorder()
+	mux.ServeHTTP(upRec, upReq)
+	if upRec.Code != http.StatusForbidden || !strings.Contains(upRec.Body.String(), wantMsg) {
+		t.Fatalf("admin upload link completion on super_admin file: status=%d body=%s", upRec.Code, upRec.Body.String())
+	}
+	// Served bytes of both files are unchanged.
+	for _, target := range []files.File{f, pf} {
+		getRec := httptest.NewRecorder()
+		mux.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/"+target.Namespace+"/"+target.Name, nil))
+		if getRec.Code != http.StatusOK || getRec.Body.String() != origBody {
+			t.Fatalf("GET %s: status=%d body=%q, want %q", target.Name, getRec.Code, getRec.Body.String(), origBody)
+		}
+	}
+
+	// 3. Admin keeps read, metadata update, delete, and restore on super_admin's file.
+	getMeta := httptest.NewRequest(http.MethodGet, "/api/files/"+f.ID, nil)
+	getMeta.Header.Set("Authorization", "Bearer cli:"+adminTok)
+	getMetaRec := httptest.NewRecorder()
+	mux.ServeHTTP(getMetaRec, getMeta)
+	if getMetaRec.Code != http.StatusOK {
+		t.Fatalf("admin GET metadata: status=%d", getMetaRec.Code)
+	}
+	delReq := httptest.NewRequest(http.MethodDelete, "/api/files/"+f.ID, nil)
+	delReq.Header.Set("Authorization", "Bearer cli:"+adminTok)
+	delRec := httptest.NewRecorder()
+	mux.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("admin DELETE: status=%d body=%s", delRec.Code, delRec.Body.String())
+	}
+	resReq := httptest.NewRequest(http.MethodPost, "/api/files/"+f.ID+"/restore", nil)
+	resReq.Header.Set("Authorization", "Bearer cli:"+adminTok)
+	resRec := httptest.NewRecorder()
+	mux.ServeHTTP(resRec, resReq)
+	if resRec.Code != http.StatusOK {
+		t.Fatalf("admin restore: status=%d body=%s", resRec.Code, resRec.Body.String())
+	}
+
+	// 4. Super_admin replace still works.
+	newBody := "<html>updated</html>"
+	saReq := httptest.NewRequest(http.MethodPut, "/api/files/"+f.ID+"/content", strings.NewReader(newBody))
+	saReq.Header.Set("Authorization", "Bearer cli:"+superTok)
+	saReq.Header.Set("Content-Type", "text/html")
+	saRec := httptest.NewRecorder()
+	mux.ServeHTTP(saRec, saReq)
+	if saRec.Code != http.StatusOK {
+		t.Fatalf("super_admin PUT content: status=%d body=%s", saRec.Code, saRec.Body.String())
+	}
+	getRec := httptest.NewRecorder()
+	mux.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/"+f.Namespace+"/"+f.Name, nil))
+	if getRec.Code != http.StatusOK || getRec.Body.String() != newBody {
+		t.Fatalf("GET after super_admin replace: status=%d body=%q, want %q", getRec.Code, getRec.Body.String(), newBody)
+	}
+}

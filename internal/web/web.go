@@ -598,6 +598,9 @@ func (h *Handler) apiReplace(w http.ResponseWriter, r *http.Request) {
 	}
 	f, err := h.apiFile(r)
 	if err == nil {
+		err = h.files.CheckContentWrite(r.Context(), f, h.apiPrincipal(r).IsSuperAdmin())
+	}
+	if err == nil {
 		f, err = h.replace(r, auth.ClientName(r.Context()), f.ID, expected)
 	}
 	respond(w, http.StatusOK, f, err)
@@ -645,6 +648,9 @@ func (h *Handler) apiRollback(w http.ResponseWriter, r *http.Request) {
 	var f files.File
 	if err == nil {
 		f, err = h.apiFile(r)
+	}
+	if err == nil {
+		err = h.files.CheckContentWrite(r.Context(), f, h.apiPrincipal(r).IsSuperAdmin())
 	}
 	if err == nil {
 		f, err = h.files.Rollback(r.Context(), f.ID, version, auth.ClientName(r.Context()))

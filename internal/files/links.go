@@ -84,6 +84,13 @@ func (s *Service) CreateUploadLink(ctx context.Context, in UploadLinkInput) (Upl
 		if f.DeletedAt != nil {
 			return UploadLink{}, fmt.Errorf("%w: file is deleted; restore it first", ErrNotFound)
 		}
+		isSuper, err := s.isSuperAdminActor(ctx, in.OwnerUserID)
+		if err != nil {
+			return UploadLink{}, err
+		}
+		if err := s.CheckContentWrite(ctx, f, isSuper); err != nil {
+			return UploadLink{}, err
+		}
 		if err := checkVersion(f.Version, in.ExpectedVersion); err != nil {
 			return UploadLink{}, err
 		}
@@ -254,7 +261,16 @@ func (s *Service) UploadWithLink(ctx context.Context, id string, in LinkUpload) 
 	}
 	var f File
 	if fileID != "" {
-		f, err = s.Replace(ctx, fileID, ReplaceInput{ContentType: in.ContentType, Body: in.Body, Size: in.Size, Client: client, ExpectedVersion: expected})
+		target, getErr := s.Get(ctx, fileID)
+		if getErr != nil {
+			err = getErr
+		} else if isSuper, actorErr := s.isSuperAdminActor(ctx, ownerUserID); actorErr != nil {
+			err = actorErr
+		} else if checkErr := s.CheckContentWrite(ctx, target, isSuper); checkErr != nil {
+			err = checkErr
+		} else {
+			f, err = s.Replace(ctx, fileID, ReplaceInput{ContentType: in.ContentType, Body: in.Body, Size: in.Size, Client: client, ExpectedVersion: expected})
+		}
 	} else {
 		if name == "" {
 			name = in.Name
