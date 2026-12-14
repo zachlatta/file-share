@@ -343,6 +343,60 @@ func TestAllowedEmails(t *testing.T) {
 	}
 }
 
+func TestAllowedEmailsStringOrArray(t *testing.T) {
+	s, svc := connectWithService(t)
+	var f files.File
+	ok(t, call(t, s, "upload_file", map[string]any{
+		"name": "str-emails.txt", "content_text": "hello", "allowed_emails": "a@example.com, b@example.com",
+	}), &f)
+	if !slices.Equal(f.AllowedEmails, []string{"a@example.com", "b@example.com"}) {
+		t.Fatalf("upload_file string allowed_emails = %q, want [a@example.com b@example.com]", f.AllowedEmails)
+	}
+
+	ok(t, call(t, s, "set_allowed_emails", map[string]any{
+		"file": f.ID, "emails": "b@example.com, a@example.com",
+	}), &f)
+	if !slices.Equal(f.AllowedEmails, []string{"a@example.com", "b@example.com"}) {
+		t.Fatalf("set_allowed_emails string = %q, want [a@example.com b@example.com]", f.AllowedEmails)
+	}
+
+	ok(t, call(t, s, "set_allowed_emails", map[string]any{
+		"file": f.ID, "emails": "c@example.com   d@example.com",
+	}), &f)
+	if !slices.Equal(f.AllowedEmails, []string{"c@example.com", "d@example.com"}) {
+		t.Fatalf("set_allowed_emails space-separated = %q, want [c@example.com d@example.com]", f.AllowedEmails)
+	}
+
+	ok(t, call(t, s, "set_allowed_emails", map[string]any{
+		"file": f.ID, "emails": "",
+	}), &f)
+	if len(f.AllowedEmails) != 0 {
+		t.Fatalf("set_allowed_emails empty string = %q, want empty", f.AllowedEmails)
+	}
+
+	var up uploadURLOutput
+	ok(t, call(t, s, "create_upload_url", map[string]any{
+		"name": "grant.txt", "allowed_emails": "a@example.com, b@example.com",
+	}), &up)
+	if up.Verify.ExpectedStatus != 401 {
+		t.Fatalf("create_upload_url verify expected_status = %d, want 401", up.Verify.ExpectedStatus)
+	}
+	tok := strings.TrimPrefix(up.UploadURL, "https://files.example.com/upload/")
+	linkID, err := auth.NewService(auth.Config{Secret: testSecret, BaseURL: "https://files.example.com"}).VerifyUpload(tok)
+	if err != nil {
+		t.Fatalf("VerifyUpload: %v", err)
+	}
+	uploaded, err := svc.UploadWithLink(t.Context(), linkID, files.LinkUpload{
+		Body: strings.NewReader("granted"), Size: 7,
+	})
+	if err != nil {
+		t.Fatalf("UploadWithLink: %v", err)
+	}
+	if !slices.Equal(uploaded.AllowedEmails, []string{"a@example.com", "b@example.com"}) {
+		t.Fatalf("create_upload_url allowed_emails = %q, want [a@example.com b@example.com]", uploaded.AllowedEmails)
+	}
+}
+
 func TestAccessLogTool(t *testing.T) {
 	s, svc := connectWithService(t)
 	var f files.File

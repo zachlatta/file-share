@@ -11,10 +11,12 @@ import (
 	"io"
 	"mime"
 	"net/url"
+	"reflect"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/zachlatta/file-share/internal/auth"
@@ -219,13 +221,44 @@ func (in *SetExpiryInput) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// EmailList accepts either a JSON array of email strings or a comma-/space-
+// separated string, matching the HTTP API's splitEmails.
+type EmailList []string
+
+func (e *EmailList) UnmarshalJSON(data []byte) error {
+	if string(bytes.TrimSpace(data)) == "null" {
+		*e = nil
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		*e = strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ' ' || r == '\n' || r == '\t' })
+		return nil
+	}
+	var list []string
+	if err := json.Unmarshal(data, &list); err != nil {
+		return err
+	}
+	*e = list
+	return nil
+}
+
+var inputSchemaOptions = &jsonschema.ForOptions{
+	TypeSchemas: map[reflect.Type]*jsonschema.Schema{
+		reflect.TypeFor[EmailList](): {
+			Types: []string{"null", "string", "array"},
+			Items: &jsonschema.Schema{Type: "string"},
+		},
+	},
+}
+
 type UploadInput struct {
 	ExpiryInput
-	Name          string   `json:"name,omitempty" jsonschema:"File name, which becomes the last part of the URL. May contain '/' to make folders. Defaults to the source_url's file name."`
-	Filename      string   `json:"filename,omitempty" jsonschema:"Alias of name."`
-	Namespace     string   `json:"namespace,omitempty" jsonschema:"Existing namespace to add this file to (to group files, e.g. a small website): the namespace UUID or URL of an earlier upload. Omit to create a new unguessable namespace; you cannot choose a new one."`
-	Password      string   `json:"password,omitempty" jsonschema:"Optional password visitors must enter to open the file."`
-	AllowedEmails []string `json:"allowed_emails,omitempty" jsonschema:"Optional: only these people can open the file, after signing in with Hack Club Auth. Exact addresses, or '@domain.com' for a whole domain. Preferred over a password for sharing with specific people."`
+	Name          string    `json:"name,omitempty" jsonschema:"File name, which becomes the last part of the URL. May contain '/' to make folders. Defaults to the source_url's file name."`
+	Filename      string    `json:"filename,omitempty" jsonschema:"Alias of name."`
+	Namespace     string    `json:"namespace,omitempty" jsonschema:"Existing namespace to add this file to (to group files, e.g. a small website): the namespace UUID or URL of an earlier upload. Omit to create a new unguessable namespace; you cannot choose a new one."`
+	Password      string    `json:"password,omitempty" jsonschema:"Optional password visitors must enter to open the file."`
+	AllowedEmails EmailList `json:"allowed_emails,omitempty" jsonschema:"Optional: only these people can open the file, after signing in with Hack Club Auth. Exact addresses, or '@domain.com' for a whole domain. Accepts an array or a comma-/space-separated string. Preferred over a password for sharing with specific people."`
 	ContentInput
 }
 
@@ -285,7 +318,7 @@ type EmailsInput struct {
 	File string `json:"file,omitempty" jsonschema:"The file: its ID, its public URL, or namespace/name."`
 	FileAliases
 	NameAlias
-	Emails []string `json:"emails" jsonschema:"The complete new list: email addresses, or '@domain.com' for a whole domain. An empty list removes the email restriction."`
+	Emails EmailList `json:"emails" jsonschema:"The complete new list: email addresses, or '@domain.com' for a whole domain. Accepts an array or a comma-/space-separated string. An empty list removes the email restriction."`
 }
 
 type AccessLogInput struct {
@@ -339,12 +372,12 @@ type PurgeInput struct {
 
 type UploadURLInput struct {
 	ExpiryInput
-	Name          string   `json:"name,omitempty" jsonschema:"Name for the new file. Omit to use the uploaded file's own name."`
-	Filename      string   `json:"filename,omitempty" jsonschema:"Alias of name."`
-	Namespace     string   `json:"namespace,omitempty" jsonschema:"Existing namespace for the new file: the namespace UUID or URL of an earlier upload. Omit for a new namespace; you cannot choose a new one."`
-	Password      string   `json:"password,omitempty" jsonschema:"Optional password visitors must enter to open the new file."`
-	AllowedEmails []string `json:"allowed_emails,omitempty" jsonschema:"Optional: only these people can open the new file, after signing in with Hack Club Auth. Exact addresses, or '@domain.com' for a whole domain."`
-	File          string   `json:"file,omitempty" jsonschema:"To replace an existing file instead: its ID, URL or namespace/name. Its name, password and allowed emails are kept."`
+	Name          string    `json:"name,omitempty" jsonschema:"Name for the new file. Omit to use the uploaded file's own name."`
+	Filename      string    `json:"filename,omitempty" jsonschema:"Alias of name."`
+	Namespace     string    `json:"namespace,omitempty" jsonschema:"Existing namespace for the new file: the namespace UUID or URL of an earlier upload. Omit for a new namespace; you cannot choose a new one."`
+	Password      string    `json:"password,omitempty" jsonschema:"Optional password visitors must enter to open the new file."`
+	AllowedEmails EmailList `json:"allowed_emails,omitempty" jsonschema:"Optional: only these people can open the new file, after signing in with Hack Club Auth. Exact addresses, or '@domain.com' for a whole domain. Accepts an array or a comma-/space-separated string."`
+	File          string    `json:"file,omitempty" jsonschema:"To replace an existing file instead: its ID, URL or namespace/name. Its name, password and allowed emails are kept."`
 	FileAliases
 	ExpectedVersion int    `json:"expected_version,omitempty" jsonschema:"With file: the version you read before editing. The upload is refused if the file has moved past it by then."`
 	ExpiresMinutes  int    `json:"expires_minutes,omitempty" jsonschema:"Deadline to start uploading (default 60 minutes, max 1440). Stored parts extend it until 24 hours after the latest part."`
@@ -476,7 +509,11 @@ func New(cfg Config) *mcp.Server {
 }
 
 func add[In, Out any](srv *mcp.Server, name, description string, annotations *mcp.ToolAnnotations, handler func(context.Context, In) (Out, error)) {
-	mcp.AddTool(srv, &mcp.Tool{Name: name, Description: description, Annotations: annotations},
+	schema, err := jsonschema.For[In](inputSchemaOptions)
+	if err != nil {
+		panic(fmt.Sprintf("mcpserver: schema for %s: %v", name, err))
+	}
+	mcp.AddTool(srv, &mcp.Tool{Name: name, Description: description, Annotations: annotations, InputSchema: schema},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, Out, error) {
 			out, err := handler(ctx, in)
 			return nil, out, err
