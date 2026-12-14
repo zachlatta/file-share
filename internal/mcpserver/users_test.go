@@ -96,15 +96,70 @@ func callHTTPMCP(t *testing.T, url, bearer, tool string, args map[string]any) (i
 	return resp.StatusCode, rpc
 }
 
-func TestMCPUserManagementSingleUserMode(t *testing.T) {
-	ts, _, _ := setupHTTPMCP(t, true)
-	status, rpc := callHTTPMCP(t, ts.URL, "cli:"+testSecret, "list_users", nil)
-	if status != http.StatusOK || !rpc.Result.IsError || !strings.Contains(rpc.Result.Content[0].Text, "single-user mode") {
-		t.Fatalf("list_users in single-user mode: status=%d rpc=%+v", status, rpc)
+func listHTTPMCPTools(t *testing.T, url, bearer string) []string {
+	t.Helper()
+	payload, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/list",
+	})
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
 	}
-	status, rpc = callHTTPMCP(t, ts.URL, "cli:"+testSecret, "create_user", map[string]any{"email": "a@hackclub.com"})
-	if status != http.StatusOK || !rpc.Result.IsError || !strings.Contains(rpc.Result.Content[0].Text, "single-user mode") {
-		t.Fatalf("create_user in single-user mode: status=%d rpc=%+v", status, rpc)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Authorization", "Bearer "+bearer)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("tools/list status = %d", resp.StatusCode)
+	}
+	var out struct {
+		Result struct {
+			Tools []struct {
+				Name string `json:"name"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, 0, len(out.Result.Tools))
+	for _, tool := range out.Result.Tools {
+		names = append(names, tool.Name)
+	}
+	return names
+}
+
+func TestMCPUserManagementSingleUserMode(t *testing.T) {
+	userTools := []string{"list_users", "create_user", "update_user", "rotate_user_token", "delete_user"}
+
+	// Single-user mode: none of the five user-management tools are listed.
+	singleTS, _, _ := setupHTTPMCP(t, true)
+	singleNames := map[string]bool{}
+	for _, n := range listHTTPMCPTools(t, singleTS.URL, "cli:"+testSecret) {
+		singleNames[n] = true
+	}
+	for _, ut := range userTools {
+		if singleNames[ut] {
+			t.Errorf("single-user tools/list unexpectedly includes %q", ut)
+		}
+	}
+
+	// Multi-user mode: all five user-management tools are listed.
+	multiTS, _, _ := setupHTTPMCP(t, false)
+	multiNames := map[string]bool{}
+	for _, n := range listHTTPMCPTools(t, multiTS.URL, "cli:"+testSecret) {
+		multiNames[n] = true
+	}
+	for _, ut := range userTools {
+		if !multiNames[ut] {
+			t.Errorf("multi-user tools/list missing %q", ut)
+		}
 	}
 }
 

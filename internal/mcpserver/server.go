@@ -551,7 +551,9 @@ func New(cfg Config) *mcp.Server {
 	add(srv, "get_request_log", "Log of every file served (public or restricted), newest first: time, method, status, the byte range sent (range_start, bytes_sent, size), IP, country, user agent and referrer. Feed polls and podcast players show up here.", readOnly, s.requestLog)
 	add(srv, "get_listening", "Per file, who fetched which parts: requests, listeners (IP plus user agent), full downloads, and coverage, the number of listeners who received each slice of the file. For a constant-bitrate MP3 a slice is the same share of the running time, so this shows which sections of a podcast episode were streamed. A player that downloads the whole episode shows full coverage whether or not it was played.", readOnly, s.listening)
 	add(srv, "get_stats", "Totals (files, bytes, deleted files, namespaces), the retention window, and the upload size limit.", readOnly, s.stats)
-	s.registerUserTools(srv, readOnly, additive, updating, destructive)
+	if s.auth != nil && !s.auth.SingleUserMode() {
+		s.registerUserTools(srv, readOnly, additive, updating, destructive)
+	}
 	return srv
 }
 
