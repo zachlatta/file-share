@@ -85,22 +85,34 @@ func (h *Handler) requireAdmin(next http.HandlerFunc) http.Handler {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid admin token"})
 			return
 		}
+		// Accept either "<token>" or "<client-name>:<token>" (matching /mcp and /api).
+		candidates := []string{token}
+		if prefix, rest, hasColon := strings.Cut(token, ":"); hasColon && rest != "" {
+			if _, validName := auth.ValidateClientName(prefix); validName {
+				candidates = append(candidates, rest)
+			}
+		}
 		if h.adminToken != "" {
-			got, want := sha256.Sum256([]byte(token)), sha256.Sum256([]byte(h.adminToken))
-			if subtle.ConstantTimeCompare(got[:], want[:]) == 1 {
-				p := auth.Principal{IsRoot: true, Role: string(files.RoleSuperAdmin)}
-				next(w, r.WithContext(auth.WithPrincipal(r.Context(), p)))
-				return
+			want := sha256.Sum256([]byte(h.adminToken))
+			for _, cand := range candidates {
+				got := sha256.Sum256([]byte(cand))
+				if subtle.ConstantTimeCompare(got[:], want[:]) == 1 {
+					p := auth.Principal{IsRoot: true, Role: string(files.RoleSuperAdmin)}
+					next(w, r.WithContext(auth.WithPrincipal(r.Context(), p)))
+					return
+				}
 			}
 		}
 		if h.auth != nil {
-			if p, valid := h.auth.VerifyUserSecret(r.Context(), token); valid {
-				if !p.IsAdmin() {
-					writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin role required"})
+			for _, cand := range candidates {
+				if p, valid := h.auth.VerifyUserSecret(r.Context(), cand); valid {
+					if !p.IsAdmin() {
+						writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin role required"})
+						return
+					}
+					next(w, r.WithContext(auth.WithPrincipal(r.Context(), p)))
 					return
 				}
-				next(w, r.WithContext(auth.WithPrincipal(r.Context(), p)))
-				return
 			}
 		}
 		w.Header().Set("WWW-Authenticate", `Bearer realm="file-share-admin"`)

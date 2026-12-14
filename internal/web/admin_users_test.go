@@ -305,3 +305,43 @@ func TestUserTokenRevealEndpoint(t *testing.T) {
 		t.Fatalf("post-rotation GET /api/user-token: status=%d, want 401", rec3.Code)
 	}
 }
+
+func TestAdminAPIClientPrefixedBearer(t *testing.T) {
+	const adminToken = "admin-token-0123456789abcdefghij"
+	mux, svc, authSvc := newMultiUserHandler(t, false, adminToken)
+	ctx := context.Background()
+
+	admin, err := svc.CreateUser(ctx, files.CreateUserInput{Email: "admin@example.com", Role: files.RoleAdmin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	user, err := svc.CreateUser(ctx, files.CreateUserInput{Email: "user@example.com", Role: files.RoleUser})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminTok, err := authSvc.SignUserSecret(admin.ID, admin.Email, admin.TokenVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userTok, err := authSvc.SignUserSecret(user.ID, user.Email, user.TokenVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Prefixed admin user token returns 200.
+	if rec := adminReq(t, mux, http.MethodGet, "/api/admin/me", "cli:"+adminTok, nil); rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/admin/me with cli:<admin token>: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	// Prefixed ADMIN_TOKEN also returns 200.
+	if rec := adminReq(t, mux, http.MethodGet, "/api/admin/me", "cli:"+adminToken, nil); rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/admin/me with cli:<ADMIN_TOKEN>: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	// Prefixed regular user token returns 403.
+	if rec := adminReq(t, mux, http.MethodGet, "/api/admin/me", "cli:"+userTok, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("GET /api/admin/me with cli:<user token>: status=%d, want 403", rec.Code)
+	}
+	// Invalid client name prefix returns 401.
+	if rec := adminReq(t, mux, http.MethodGet, "/api/admin/me", "bad/client:"+adminTok, nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /api/admin/me with invalid client prefix: status=%d, want 401", rec.Code)
+	}
+}
