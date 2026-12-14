@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/zachlatta/file-share/internal/auth"
@@ -37,9 +38,14 @@ type usersListOutput struct {
 	Users []files.User `json:"users"`
 }
 
+const userTokenRevealTTL = 10 * time.Minute
+
 type userTokenOutput struct {
-	User  files.User `json:"user"`
-	Token string     `json:"token"`
+	User        files.User `json:"user"`
+	TokenURL    string     `json:"token_url"`
+	ExpiresAt   time.Time  `json:"expires_at"`
+	SingleUse   bool       `json:"single_use"`
+	SaveCommand string     `json:"save_command"`
 }
 
 type userOutput struct {
@@ -55,9 +61,9 @@ func principal(ctx context.Context) auth.Principal {
 
 func (s *server) registerUserTools(srv *mcp.Server, readOnly, additive, updating, destructive *mcp.ToolAnnotations) {
 	add(srv, "list_users", "List all users on this multi-user instance (admin or super_admin only).", readOnly, s.listUsers)
-	add(srv, "create_user", "Add a user to this multi-user instance and issue their secret token (shown once). Admins can add regular users; only super_admin can add admins.", additive, s.createUser)
+	add(srv, "create_user", "Add a user to this multi-user instance and return a single-use token_url (valid 10 minutes) and save_command so the user secret never enters MCP transcripts. Admins can add regular users; only super_admin can add admins.", additive, s.createUser)
 	add(srv, "update_user", "Update a user's name, role, or active status. Disabling a user revokes their tokens immediately. Admins can update regular users; only super_admin can change roles or update admins.", updating, s.updateUser)
-	add(srv, "rotate_user_token", "Issue a new secret token for an active user and immediately revoke their previous token and OAuth sessions. Shown once.", updating, s.rotateUserToken)
+	add(srv, "rotate_user_token", "Revoke an active user's previous token and OAuth sessions and return a single-use token_url (valid 10 minutes) and save_command to fetch the new secret without exposing it in MCP transcripts.", updating, s.rotateUserToken)
 	add(srv, "delete_user", "Delete a user (requires confirm=true). Their tokens stop working immediately; existing files remain. Admins can delete regular users; only super_admin can delete admins.", destructive, s.deleteUser)
 }
 
@@ -105,11 +111,22 @@ func (s *server) createUser(ctx context.Context, in CreateUserInput) (userTokenO
 	if err != nil {
 		return userTokenOutput{}, err
 	}
-	tok, err := s.auth.SignUserSecret(u.ID, u.Email, u.TokenVersion)
+	return s.mintUserTokenReveal(u)
+}
+
+func (s *server) mintUserTokenReveal(u files.User) (userTokenOutput, error) {
+	reveal, err := s.auth.SignUserTokenReveal(u.ID, u.TokenVersion, userTokenRevealTTL)
 	if err != nil {
 		return userTokenOutput{}, err
 	}
-	return userTokenOutput{User: u, Token: tok}, nil
+	tokenURL := s.files.BaseURL() + "/api/user-token/" + reveal
+	return userTokenOutput{
+		User:        u,
+		TokenURL:    tokenURL,
+		ExpiresAt:   time.Now().UTC().Add(userTokenRevealTTL).Truncate(time.Second),
+		SingleUse:   true,
+		SaveCommand: fmt.Sprintf("umask 077; curl -sS --fail-with-body -o ~/.config/file-share/token '%s'", tokenURL),
+	}, nil
 }
 
 func (s *server) updateUser(ctx context.Context, in UpdateUserInput) (userOutput, error) {
@@ -156,11 +173,7 @@ func (s *server) rotateUserToken(ctx context.Context, in UserRefInput) (userToke
 	if err != nil {
 		return userTokenOutput{}, err
 	}
-	tok, err := s.auth.SignUserSecret(updated.ID, updated.Email, updated.TokenVersion)
-	if err != nil {
-		return userTokenOutput{}, err
-	}
-	return userTokenOutput{User: updated, Token: tok}, nil
+	return s.mintUserTokenReveal(updated)
 }
 
 func (s *server) deleteUser(ctx context.Context, in DeleteUserInput) (okOutput, error) {

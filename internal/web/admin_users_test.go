@@ -249,3 +249,59 @@ func TestAdminUsersMultiUserHierarchyAndFileScoping(t *testing.T) {
 		t.Fatalf("delete carol: %d %s", delRec.Code, delRec.Body.String())
 	}
 }
+
+func TestUserTokenRevealEndpoint(t *testing.T) {
+	mux, svc, authSvc := newMultiUserHandler(t, false, "admin-token-0123456789abcdefghij")
+	ctx := context.Background()
+
+	u, err := svc.CreateUser(ctx, files.CreateUserInput{Email: "user@example.com", Role: files.RoleUser})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reveal, err := authSvc.SignUserTokenReveal(u.ID, u.TokenVersion, 10*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// First GET returns 200 text/plain with Cache-Control: no-store and a working user_secret.
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/user-token/"+reveal, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("first GET /api/user-token: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
+		t.Fatalf("Content-Type = %q, want text/plain*", ct)
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", cc)
+	}
+	secret := strings.TrimSpace(rec.Body.String())
+	apiReq := httptest.NewRequest(http.MethodGet, "/api/files", nil)
+	apiReq.Header.Set("Authorization", "Bearer cli:"+secret)
+	apiRec := httptest.NewRecorder()
+	mux.ServeHTTP(apiRec, apiReq)
+	if apiRec.Code != http.StatusOK {
+		t.Fatalf("revealed token failed to authenticate on /api/files: %d %s", apiRec.Code, apiRec.Body.String())
+	}
+
+	// Second GET returns 410 Gone.
+	rec2 := httptest.NewRecorder()
+	mux.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/api/user-token/"+reveal, nil))
+	if rec2.Code != http.StatusGone {
+		t.Fatalf("second GET /api/user-token: status=%d, want 410", rec2.Code)
+	}
+
+	// Post-rotation reveal returns 401.
+	reveal2, err := authSvc.SignUserTokenReveal(u.ID, u.TokenVersion, 10*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.RotateUserToken(ctx, u.ID); err != nil {
+		t.Fatal(err)
+	}
+	rec3 := httptest.NewRecorder()
+	mux.ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "/api/user-token/"+reveal2, nil))
+	if rec3.Code != http.StatusUnauthorized {
+		t.Fatalf("post-rotation GET /api/user-token: status=%d, want 401", rec3.Code)
+	}
+}

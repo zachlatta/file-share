@@ -180,7 +180,7 @@ func logRequests(logger *slog.Logger, next http.Handler) http.Handler {
 			return
 		}
 		p := r.URL.Path
-		for _, prefix := range []string{"/upload/", "/download/"} {
+		for _, prefix := range []string{"/upload/", "/download/", "/api/user-token/"} {
 			if len(p) > len(prefix) && p[:len(prefix)] == prefix {
 				p = prefix + "…"
 			}

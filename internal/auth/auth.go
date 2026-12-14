@@ -498,6 +498,54 @@ func (s *Service) SignUserSecret(userID, email string, tokenVersion int) (string
 	})
 }
 
+// ErrTokenRevealUsed is returned when a single-use user_token_reveal link is
+// requested a second time.
+var ErrTokenRevealUsed = errors.New("user token reveal link already used")
+
+// SignUserTokenReveal mints a short-lived, single-use token that can be
+// exchanged once at GET /api/user-token/{reveal} for a freshly signed
+// user_secret.
+func (s *Service) SignUserTokenReveal(userID string, tokenVersion int, ttl time.Duration) (string, error) {
+	if userID == "" || tokenVersion < 1 || ttl <= 0 {
+		return "", errors.New("invalid user token reveal parameters")
+	}
+	return s.sign(signedPayload{
+		Type:         "user_token_reveal",
+		UserID:       userID,
+		TokenVersion: tokenVersion,
+		Nonce:        nonce(),
+		Exp:          s.now().Add(ttl).Unix(),
+		Iat:          s.now().Unix(),
+	})
+}
+
+// ConsumeUserTokenReveal validates a user_token_reveal token, checks that the
+// user is active with a matching token_version, consumes its nonce once, and
+// returns a freshly signed user_secret.
+func (s *Service) ConsumeUserTokenReveal(ctx context.Context, token string) (string, error) {
+	if s.singleUserMode || s.lookupUser == nil || token == "" {
+		return "", errors.New("invalid or expired token reveal link")
+	}
+	var raw signedPayload
+	if err := s.verify(token, "user_token_reveal", &raw); err != nil {
+		return "", err
+	}
+	if raw.UserID == "" || raw.TokenVersion < 1 || raw.Nonce == "" {
+		return "", errors.New("malformed token reveal payload")
+	}
+	if s.now().Unix() > raw.Exp {
+		return "", errors.New("token reveal link expired")
+	}
+	p, ok := s.resolveUser(ctx, raw.UserID, raw.TokenVersion)
+	if !ok {
+		return "", errors.New("user is inactive or token version changed")
+	}
+	if !s.consume(token, raw.Exp) {
+		return "", ErrTokenRevealUsed
+	}
+	return s.SignUserSecret(p.UserID, p.Email, raw.TokenVersion)
+}
+
 // VerifyUserSecret verifies a user_secret token in multi-user mode and checks
 // that the user is still active with a matching token_version.
 func (s *Service) VerifyUserSecret(ctx context.Context, token string) (Principal, bool) {

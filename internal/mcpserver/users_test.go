@@ -109,11 +109,44 @@ func TestMCPUserManagementSingleUserMode(t *testing.T) {
 }
 
 func TestMCPUserManagementAndScoping(t *testing.T) {
-	ts, svc, _ := setupHTTPMCP(t, false)
+	ts, svc, authSvc := setupHTTPMCP(t, false)
 	ctx := context.Background()
 
 	if _, err := svc.EnsureSuperAdmin(ctx, "zach@hackclub.com"); err != nil {
 		t.Fatal(err)
+	}
+
+	revealSecret := func(t *testing.T, rawJSON string) (files.User, string) {
+		t.Helper()
+		var raw map[string]any
+		if err := json.Unmarshal([]byte(rawJSON), &raw); err != nil {
+			t.Fatal(err)
+		}
+		if _, hasToken := raw["token"]; hasToken {
+			t.Fatalf("MCP output must not include inline token: %s", rawJSON)
+		}
+		var out struct {
+			User        files.User `json:"user"`
+			TokenURL    string     `json:"token_url"`
+			SaveCommand string     `json:"save_command"`
+			SingleUse   bool       `json:"single_use"`
+		}
+		if err := json.Unmarshal([]byte(rawJSON), &out); err != nil {
+			t.Fatal(err)
+		}
+		const prefix = "https://files.hackclub.com/api/user-token/"
+		if !strings.HasPrefix(out.TokenURL, prefix) || !out.SingleUse || !strings.Contains(out.SaveCommand, out.TokenURL) {
+			t.Fatalf("unexpected reveal output: %+v", out)
+		}
+		reveal := strings.TrimPrefix(out.TokenURL, prefix)
+		if _, ok := authSvc.VerifyUserSecret(ctx, reveal); ok {
+			t.Fatal("token_url reveal token must not authenticate as user_secret")
+		}
+		secret, err := authSvc.ConsumeUserTokenReveal(ctx, reveal)
+		if err != nil {
+			t.Fatalf("ConsumeUserTokenReveal: %v", err)
+		}
+		return out.User, secret
 	}
 
 	// Root MCP_SECRET (super_admin) creates an admin (bob) and a user (alice).
@@ -123,13 +156,9 @@ func TestMCPUserManagementAndScoping(t *testing.T) {
 	if status != http.StatusOK || rpc.Result.IsError {
 		t.Fatalf("create bob: status=%d rpc=%+v", status, rpc)
 	}
-	var bobResp struct {
-		User  files.User `json:"user"`
-		Token string     `json:"token"`
-	}
-	_ = json.Unmarshal([]byte(rpc.Result.Content[0].Text), &bobResp)
-	if bobResp.User.Role != files.RoleAdmin || bobResp.Token == "" {
-		t.Fatalf("bobResp = %+v", bobResp)
+	bobUser, bobTok := revealSecret(t, rpc.Result.Content[0].Text)
+	if bobUser.Role != files.RoleAdmin || bobTok == "" {
+		t.Fatalf("bobUser = %+v", bobUser)
 	}
 
 	status, rpc = callHTTPMCP(t, ts.URL, "cli:"+testSecret, "create_user", map[string]any{
@@ -138,30 +167,22 @@ func TestMCPUserManagementAndScoping(t *testing.T) {
 	if status != http.StatusOK || rpc.Result.IsError {
 		t.Fatalf("create alice: status=%d rpc=%+v", status, rpc)
 	}
-	var aliceResp struct {
-		User  files.User `json:"user"`
-		Token string     `json:"token"`
-	}
-	_ = json.Unmarshal([]byte(rpc.Result.Content[0].Text), &aliceResp)
+	aliceUser, aliceTok := revealSecret(t, rpc.Result.Content[0].Text)
 
 	// Admin (bob) can list users and create a regular user (carol), but cannot create an admin.
-	status, rpc = callHTTPMCP(t, ts.URL, "bob:"+bobResp.Token, "list_users", nil)
+	status, rpc = callHTTPMCP(t, ts.URL, "bob:"+bobTok, "list_users", nil)
 	if status != http.StatusOK || rpc.Result.IsError || !strings.Contains(rpc.Result.Content[0].Text, "alice@hackclub.com") {
 		t.Fatalf("bob list_users: status=%d rpc=%+v", status, rpc)
 	}
-	status, rpc = callHTTPMCP(t, ts.URL, "bob:"+bobResp.Token, "create_user", map[string]any{
+	status, rpc = callHTTPMCP(t, ts.URL, "bob:"+bobTok, "create_user", map[string]any{
 		"email": "carol@hackclub.com", "role": "user",
 	})
 	if status != http.StatusOK || rpc.Result.IsError {
 		t.Fatalf("bob create carol: status=%d rpc=%+v", status, rpc)
 	}
-	var carolResp struct {
-		User  files.User `json:"user"`
-		Token string     `json:"token"`
-	}
-	_ = json.Unmarshal([]byte(rpc.Result.Content[0].Text), &carolResp)
+	carolUser, carolTok := revealSecret(t, rpc.Result.Content[0].Text)
 
-	status, rpc = callHTTPMCP(t, ts.URL, "bob:"+bobResp.Token, "create_user", map[string]any{
+	status, rpc = callHTTPMCP(t, ts.URL, "bob:"+bobTok, "create_user", map[string]any{
 		"email": "dave@hackclub.com", "role": "admin",
 	})
 	if status != http.StatusOK || !rpc.Result.IsError {
@@ -169,13 +190,13 @@ func TestMCPUserManagementAndScoping(t *testing.T) {
 	}
 
 	// Regular user (alice) cannot list or create users.
-	status, rpc = callHTTPMCP(t, ts.URL, "alice:"+aliceResp.Token, "list_users", nil)
+	status, rpc = callHTTPMCP(t, ts.URL, "alice:"+aliceTok, "list_users", nil)
 	if status != http.StatusOK || !rpc.Result.IsError {
 		t.Fatalf("alice should not list_users: status=%d rpc=%+v", status, rpc)
 	}
 
 	// Alice uploads a file; carol cannot see or read it, and cannot upload into alice's namespace.
-	status, rpc = callHTTPMCP(t, ts.URL, "alice:"+aliceResp.Token, "upload_file", map[string]any{
+	status, rpc = callHTTPMCP(t, ts.URL, "alice:"+aliceTok, "upload_file", map[string]any{
 		"name": "notes.txt", "content_text": "alice private notes",
 	})
 	if status != http.StatusOK || rpc.Result.IsError {
@@ -183,41 +204,46 @@ func TestMCPUserManagementAndScoping(t *testing.T) {
 	}
 	var aliceFile files.File
 	_ = json.Unmarshal([]byte(rpc.Result.Content[0].Text), &aliceFile)
-	if aliceFile.OwnerUserID != aliceResp.User.ID {
-		t.Fatalf("aliceFile.OwnerUserID = %q, want %q", aliceFile.OwnerUserID, aliceResp.User.ID)
+	if aliceFile.OwnerUserID != aliceUser.ID {
+		t.Fatalf("aliceFile.OwnerUserID = %q, want %q", aliceFile.OwnerUserID, aliceUser.ID)
 	}
 
-	status, rpc = callHTTPMCP(t, ts.URL, "carol:"+carolResp.Token, "list_files", nil)
+	status, rpc = callHTTPMCP(t, ts.URL, "carol:"+carolTok, "list_files", nil)
 	if status != http.StatusOK || rpc.Result.IsError || strings.Contains(rpc.Result.Content[0].Text, aliceFile.ID) {
 		t.Fatalf("carol list_files leaked alice file: status=%d rpc=%+v", status, rpc)
 	}
-	status, rpc = callHTTPMCP(t, ts.URL, "carol:"+carolResp.Token, "get_file", map[string]any{"file": aliceFile.ID})
+	status, rpc = callHTTPMCP(t, ts.URL, "carol:"+carolTok, "get_file", map[string]any{"file": aliceFile.ID})
 	if status != http.StatusOK || !rpc.Result.IsError {
 		t.Fatalf("carol get_file should fail: status=%d rpc=%+v", status, rpc)
 	}
-	status, rpc = callHTTPMCP(t, ts.URL, "carol:"+carolResp.Token, "upload_file", map[string]any{
+	status, rpc = callHTTPMCP(t, ts.URL, "carol:"+carolTok, "upload_file", map[string]any{
 		"name": "bad.txt", "namespace": aliceFile.Namespace, "content_text": "nope",
 	})
 	if status != http.StatusOK || !rpc.Result.IsError {
 		t.Fatalf("carol upload into alice namespace should fail: status=%d rpc=%+v", status, rpc)
 	}
 
-	// Bob rotates carol's token; carol's old token immediately fails with 401.
-	status, rpc = callHTTPMCP(t, ts.URL, "bob:"+bobResp.Token, "rotate_user_token", map[string]any{"user": "carol@hackclub.com"})
+	// Bob rotates carol's token; output uses token_url (no inline secret); carol's old token fails with 401.
+	status, rpc = callHTTPMCP(t, ts.URL, "bob:"+bobTok, "rotate_user_token", map[string]any{"user": "carol@hackclub.com"})
 	if status != http.StatusOK || rpc.Result.IsError {
 		t.Fatalf("rotate carol token: status=%d rpc=%+v", status, rpc)
 	}
-	status, _ = callHTTPMCP(t, ts.URL, "carol:"+carolResp.Token, "list_files", nil)
+	_, carolNewTok := revealSecret(t, rpc.Result.Content[0].Text)
+	status, _ = callHTTPMCP(t, ts.URL, "carol:"+carolTok, "list_files", nil)
 	if status != http.StatusUnauthorized {
 		t.Fatalf("carol old token status = %d, want 401", status)
 	}
+	status, rpc = callHTTPMCP(t, ts.URL, "carol:"+carolNewTok, "list_files", nil)
+	if status != http.StatusOK || rpc.Result.IsError {
+		t.Fatalf("carol new token failed: status=%d rpc=%+v", status, rpc)
+	}
 
 	// Bob deletes carol (requires confirm=true).
-	status, rpc = callHTTPMCP(t, ts.URL, "bob:"+bobResp.Token, "delete_user", map[string]any{"user": carolResp.User.ID, "confirm": false})
+	status, rpc = callHTTPMCP(t, ts.URL, "bob:"+bobTok, "delete_user", map[string]any{"user": carolUser.ID, "confirm": false})
 	if status != http.StatusOK || !rpc.Result.IsError {
 		t.Fatalf("delete_user without confirm should fail: status=%d rpc=%+v", status, rpc)
 	}
-	status, rpc = callHTTPMCP(t, ts.URL, "bob:"+bobResp.Token, "delete_user", map[string]any{"user": carolResp.User.ID, "confirm": true})
+	status, rpc = callHTTPMCP(t, ts.URL, "bob:"+bobTok, "delete_user", map[string]any{"user": carolUser.ID, "confirm": true})
 	if status != http.StatusOK || rpc.Result.IsError {
 		t.Fatalf("delete_user with confirm: status=%d rpc=%+v", status, rpc)
 	}

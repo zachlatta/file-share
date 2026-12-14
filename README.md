@@ -331,10 +331,15 @@ to enable multi-user mode:
 - **Roles:** `super_admin` (bootstrapped from `SUPER_USER_EMAIL`) can add/manage `admin` and
   `user` accounts; `admin` can add/manage regular `user` accounts; `user` can upload and manage
   only their own files and namespaces.
-- **Stateless user tokens:** each user receives an HMAC-signed secret token (`user_secret`)
-  shown once on creation or rotation. Rotating a token or disabling/deleting a user bumps or
-  invalidates their `token_version` / `active` state, revoking their token and OAuth sessions
-  immediately. Users authenticate on `/oauth/authorize` or via `Authorization: Bearer <client>:<token>`.
+- **Stateless user tokens:** each user receives an HMAC-signed secret token (`user_secret`).
+  In `/admin`, the token is shown once on creation or rotation. In MCP (`create_user` and
+  `rotate_user_token`), no secret is placed in tool output; instead, the tool returns a
+  single-use `token_url` (`GET /api/user-token/{reveal}`, valid for 10 minutes, returning
+  `text/plain` with `Cache-Control: no-store`) and a `save_command` to write the token to a
+  `0600` file directly. Rotating a token or disabling/deleting a user bumps or invalidates
+  their `token_version` / `active` state, revoking their token, OAuth sessions, and any
+  unredeemed reveal link immediately. Users authenticate on `/oauth/authorize` or via
+  `Authorization: Bearer <client>:<token>`.
 - **Management surfaces:** `super_admin` and `admin` users can manage accounts from `/admin`
   (signing in with `ADMIN_TOKEN` or their own admin user token, held in page memory only) or
   through the MCP tools `list_users`, `create_user`, `update_user`, `rotate_user_token`, and

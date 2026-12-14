@@ -75,19 +75,25 @@ func stripQuery(raw string) string {
 	return u.String()
 }
 
-// redactLinkToken cuts a decoded path that, once cleaned, is an upload or
-// download link (any case) down to "/upload/" or "/download/". Those links
-// carry a bearer token in the next segment.
+// redactLinkToken cuts a decoded path that, once cleaned, is an upload,
+// download, or user-token reveal link (any case) down to its prefix without
+// the trailing bearer token segment.
 func redactLinkToken(p string) (string, bool) {
 	clean := path.Clean("/" + p)
-	first, rest, _ := strings.Cut(clean[1:], "/")
-	if rest == "" || !strings.EqualFold(first, "upload") && !strings.EqualFold(first, "download") {
+	parts := strings.Split(clean[1:], "/")
+	var prefix string
+	switch {
+	case len(parts) >= 2 && (strings.EqualFold(parts[0], "upload") || strings.EqualFold(parts[0], "download")):
+		prefix = parts[0] + "/"
+	case len(parts) >= 3 && strings.EqualFold(parts[0], "api") && strings.EqualFold(parts[1], "user-token"):
+		prefix = parts[0] + "/" + parts[1] + "/"
+	default:
 		return p, false
 	}
 	if strings.HasPrefix(p, "/") {
-		return "/" + first + "/", true
+		return "/" + prefix, true
 	}
-	return first + "/", true
+	return prefix, true
 }
 
 // countsAsView skips HEAD requests and the follow-up chunks of a range

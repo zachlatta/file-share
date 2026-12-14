@@ -28,7 +28,7 @@ func TestUsageAndConfigErrors(t *testing.T) {
 func TestLogsNeverContainTokensOrQueries(t *testing.T) {
 	var logs bytes.Buffer
 	h := logRequests(slog.New(slog.NewJSONHandler(&logs, nil)), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
-	for _, target := range []string{"/upload/SECRETTOKEN", "/download/SECRETTOKEN", "/ns/file.txt?password=SECRETPW"} {
+	for _, target := range []string{"/upload/SECRETTOKEN", "/download/SECRETTOKEN", "/api/user-token/SECRETREVEAL", "/ns/file.txt?password=SECRETPW"} {
 		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, target, nil))
 	}
 	if strings.Contains(logs.String(), "SECRET") {

@@ -282,6 +282,9 @@ func TestStripQueryRedactsLinkTokens(t *testing.T) {
 	cases := map[string]string{
 		"https://files.example.com/download/tok.en-123?x=1#f": "https://files.example.com/download/",
 		"https://files.example.com/upload/tok/parts/1":        "https://files.example.com/upload/",
+		"https://files.example.com/api/user-token/tok.en-123": "https://files.example.com/api/user-token/",
+		"https://files.example.com/API/USER-TOKEN/TOK":        "https://files.example.com/API/USER-TOKEN/",
+		"/api/user-token/tok":                                 "/api/user-token/",
 		"https://files.example.com/Download/TOK":              "https://files.example.com/Download/",
 		"https://files.example.com/UPLOAD/tok/":               "https://files.example.com/UPLOAD/",
 		"https://files.example.com//download//tok":            "https://files.example.com/download/",

@@ -82,6 +82,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.Handle("POST /api/files/{id}/rollback", api(h.apiRollback))
 	mux.Handle("DELETE /api/files/{id}", api(h.apiDelete))
 	mux.Handle("POST /api/files/{id}/restore", api(h.apiRestore))
+	mux.HandleFunc("GET /api/user-token/{reveal}", h.revealUserToken)
 
 	mux.HandleFunc("GET /upload/{token}", h.signedUpload)
 	mux.HandleFunc("PUT /upload/{token}", h.signedUpload)
@@ -380,6 +381,22 @@ func (h *Handler) signedDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "private, no-store")
 	h.send(w, r, f, grant.Version)
+}
+
+func (h *Handler) revealUserToken(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	secret, err := h.auth.ConsumeUserTokenReveal(r.Context(), r.PathValue("reveal"))
+	if err != nil {
+		status := http.StatusUnauthorized
+		if errors.Is(err, auth.ErrTokenRevealUsed) {
+			status = http.StatusGone
+		}
+		http.Error(w, "invalid, expired, or already-used token link", status)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, secret)
 }
 
 // upload is an incoming file from either a multipart form (field "file",

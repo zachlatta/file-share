@@ -177,3 +177,75 @@ func TestSingleUserModeRejectsUserSecrets(t *testing.T) {
 		t.Fatal("single-user mode should reject user_secret")
 	}
 }
+
+func TestUserTokenReveal(t *testing.T) {
+	now := time.Now()
+	u := UserRecord{ID: "user-1", Email: "alice@example.com", Role: "user", TokenVersion: 1, Active: true}
+	svc := NewService(Config{
+		Secret:         secret,
+		BaseURL:        "https://files.example.com",
+		SingleUserMode: false,
+		Now:            func() time.Time { return now },
+		LookupUser: func(_ context.Context, id string) (UserRecord, error) {
+			if id == u.ID {
+				return u, nil
+			}
+			return UserRecord{}, errors.New("not found")
+		},
+	})
+
+	reveal, err := svc.SignUserTokenReveal(u.ID, u.TokenVersion, 10*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Reveal token must NOT work directly as a user_secret.
+	if _, ok := svc.VerifyUserSecret(context.Background(), reveal); ok {
+		t.Fatal("user_token_reveal accepted as user_secret")
+	}
+
+	// First consume returns a working user_secret.
+	userSecret, err := svc.ConsumeUserTokenReveal(context.Background(), reveal)
+	if err != nil {
+		t.Fatalf("first ConsumeUserTokenReveal: %v", err)
+	}
+	p, ok := svc.VerifyUserSecret(context.Background(), userSecret)
+	if !ok || p.UserID != u.ID {
+		t.Fatalf("returned token did not authenticate as %s", u.ID)
+	}
+
+	// Second consume returns ErrTokenRevealUsed.
+	if _, err := svc.ConsumeUserTokenReveal(context.Background(), reveal); !errors.Is(err, ErrTokenRevealUsed) {
+		t.Fatalf("second ConsumeUserTokenReveal err = %v, want ErrTokenRevealUsed", err)
+	}
+
+	// Wrong-type tokens are refused.
+	for _, wrong := range []string{
+		userSecret,
+		svc.SignUpload("link-1", time.Hour),
+		svc.SignDownload(DownloadGrant{FileID: "file-1"}, time.Hour),
+	} {
+		if _, err := svc.ConsumeUserTokenReveal(context.Background(), wrong); err == nil {
+			t.Fatal("wrong-type token accepted by ConsumeUserTokenReveal")
+		}
+	}
+
+	// Expired reveal token is refused.
+	expReveal, err := svc.SignUserTokenReveal(u.ID, u.TokenVersion, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(2 * time.Minute)
+	if _, err := svc.ConsumeUserTokenReveal(context.Background(), expReveal); err == nil {
+		t.Fatal("expired reveal token accepted")
+	}
+
+	// Post-rotation reveal token is refused.
+	rotReveal, err := svc.SignUserTokenReveal(u.ID, u.TokenVersion, 10*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.TokenVersion = 2
+	if _, err := svc.ConsumeUserTokenReveal(context.Background(), rotReveal); err == nil {
+		t.Fatal("post-rotation reveal token accepted")
+	}
+}
