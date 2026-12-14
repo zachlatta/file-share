@@ -125,7 +125,7 @@ func (s *server) mintUserTokenReveal(u files.User) (userTokenOutput, error) {
 		TokenURL:    tokenURL,
 		ExpiresAt:   time.Now().UTC().Add(userTokenRevealTTL).Truncate(time.Second),
 		SingleUse:   true,
-		SaveCommand: fmt.Sprintf("umask 077; curl -sS --fail-with-body -o ~/.config/file-share/token '%s'", tokenURL),
+		SaveCommand: fmt.Sprintf("umask 077; curl -sS --fail-with-body --create-dirs -o ~/.config/file-share/token '%s'", tokenURL),
 	}, nil
 }
 

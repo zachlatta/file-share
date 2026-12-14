@@ -190,7 +190,7 @@ func TestMCPUserManagementAndScoping(t *testing.T) {
 			t.Fatal(err)
 		}
 		const prefix = "https://files.hackclub.com/api/user-token/"
-		if !strings.HasPrefix(out.TokenURL, prefix) || !out.SingleUse || !strings.Contains(out.SaveCommand, out.TokenURL) {
+		if !strings.HasPrefix(out.TokenURL, prefix) || !out.SingleUse || !strings.Contains(out.SaveCommand, out.TokenURL) || !strings.Contains(out.SaveCommand, "--create-dirs") {
 			t.Fatalf("unexpected reveal output: %+v", out)
 		}
 		reveal := strings.TrimPrefix(out.TokenURL, prefix)

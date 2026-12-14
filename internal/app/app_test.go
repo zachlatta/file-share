@@ -9,6 +9,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -404,19 +407,37 @@ func TestMultiUserEndToEnd(t *testing.T) {
 		t.Fatalf("create_user: %v %+v", err, createRes)
 	}
 	var aliceCreated struct {
-		User     files.User `json:"user"`
-		TokenURL string     `json:"token_url"`
+		User        files.User `json:"user"`
+		TokenURL    string     `json:"token_url"`
+		SaveCommand string     `json:"save_command"`
 	}
 	_ = json.Unmarshal([]byte(createRes.Content[0].(*mcp.TextContent).Text), &aliceCreated)
-	if aliceCreated.TokenURL == "" {
-		t.Fatalf("create_user returned empty token_url: %s", createRes.Content[0].(*mcp.TextContent).Text)
+	if aliceCreated.TokenURL == "" || aliceCreated.SaveCommand == "" {
+		t.Fatalf("create_user missing token_url or save_command: %s", createRes.Content[0].(*mcp.TextContent).Text)
 	}
-	tokResp, err := http.Get(aliceCreated.TokenURL)
-	if err != nil || tokResp.StatusCode != http.StatusOK {
-		t.Fatalf("GET token_url: %v %v", tokResp, err)
+	// Run save_command with a fresh empty HOME so missing parent dirs must be created.
+	freshHome := t.TempDir()
+	cmd := exec.CommandContext(t.Context(), "sh", "-c", aliceCreated.SaveCommand)
+	cmd.Env = append(os.Environ(), "HOME="+freshHome)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("save_command failed on fresh HOME: %v\noutput: %s", err, out)
 	}
-	tokBytes, _ := io.ReadAll(tokResp.Body)
-	tokResp.Body.Close()
+	tokenDir := filepath.Join(freshHome, ".config", "file-share")
+	if info, err := os.Stat(tokenDir); err != nil {
+		t.Fatalf("stat %s: %v", tokenDir, err)
+	} else if mode := info.Mode().Perm(); mode != 0o700 {
+		t.Fatalf("%s mode = %04o, want 0700", tokenDir, mode)
+	}
+	tokenPath := filepath.Join(tokenDir, "token")
+	if info, err := os.Stat(tokenPath); err != nil {
+		t.Fatalf("stat %s: %v", tokenPath, err)
+	} else if mode := info.Mode().Perm(); mode != 0o600 {
+		t.Fatalf("%s mode = %04o, want 0600", tokenPath, mode)
+	}
+	tokBytes, err := os.ReadFile(tokenPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", tokenPath, err)
+	}
 	aliceToken := strings.TrimSpace(string(tokBytes))
 	// Second GET of single-use reveal URL must return 410 Gone.
 	tokResp2, err := http.Get(aliceCreated.TokenURL)
