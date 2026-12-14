@@ -404,13 +404,29 @@ func TestMultiUserEndToEnd(t *testing.T) {
 		t.Fatalf("create_user: %v %+v", err, createRes)
 	}
 	var aliceCreated struct {
-		User  files.User `json:"user"`
-		Token string     `json:"token"`
+		User     files.User `json:"user"`
+		TokenURL string     `json:"token_url"`
 	}
 	_ = json.Unmarshal([]byte(createRes.Content[0].(*mcp.TextContent).Text), &aliceCreated)
+	if aliceCreated.TokenURL == "" {
+		t.Fatalf("create_user returned empty token_url: %s", createRes.Content[0].(*mcp.TextContent).Text)
+	}
+	tokResp, err := http.Get(aliceCreated.TokenURL)
+	if err != nil || tokResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET token_url: %v %v", tokResp, err)
+	}
+	tokBytes, _ := io.ReadAll(tokResp.Body)
+	tokResp.Body.Close()
+	aliceToken := strings.TrimSpace(string(tokBytes))
+	// Second GET of single-use reveal URL must return 410 Gone.
+	tokResp2, err := http.Get(aliceCreated.TokenURL)
+	if err != nil || tokResp2.StatusCode != http.StatusGone {
+		t.Fatalf("second GET token_url: %v %v, want 410", tokResp2, err)
+	}
+	tokResp2.Body.Close()
 
 	// 3. Sub-user connects via OAuth, uploads a file, and is denied list_users.
-	aliceAccess := oauthWithSecret(t, server.URL, aliceCreated.Token)
+	aliceAccess := oauthWithSecret(t, server.URL, aliceToken)
 	aliceClient := mcp.NewClient(&mcp.Implementation{Name: "alice", Version: "test"}, nil)
 	aliceSession, err := aliceClient.Connect(t.Context(), &mcp.StreamableClientTransport{
 		Endpoint: server.URL + "/mcp", HTTPClient: &http.Client{Transport: bearerTransport{aliceAccess}},
