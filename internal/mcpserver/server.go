@@ -66,11 +66,46 @@ func (a FileAliases) refs(file string) []namedRef {
 	return []namedRef{{"file", file}, {"id", a.ID}, {"url", a.URL}}
 }
 
-// refs adds namespace+name to file's references. Either half alone is an
-// error rather than a guess.
+// isBareFileName reports whether value is a file name rather than a file ID
+// (UUID), an http(s) URL, or a "<namespace-uuid>/<name>" reference.
+func isBareFileName(value string) bool {
+	v := strings.TrimSpace(value)
+	if v == "" {
+		return false
+	}
+	if _, err := uuid.Parse(v); err == nil {
+		return false
+	}
+	if u, err := url.Parse(v); err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" {
+		return false
+	}
+	first, rest, hasSlash := strings.Cut(strings.TrimPrefix(v, "/"), "/")
+	if hasSlash && rest != "" {
+		if _, err := uuid.Parse(first); err == nil {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeNamespace(namespace string) string {
+	namespace = strings.TrimSpace(namespace)
+	if u, err := url.Parse(namespace); err == nil && u.Scheme != "" && u.Host != "" {
+		namespace, _, _ = strings.Cut(strings.TrimPrefix(u.Path, "/"), "/")
+	}
+	return strings.Trim(namespace, "/")
+}
+
+// refs adds namespace+name to file's references. When namespace is set and
+// file is a bare file name (not a UUID, URL, or namespace/name), it is treated
+// as namespace/file. Either half alone is an error rather than a guess.
 func (a NameAlias) refs(file string, aliases FileAliases) ([]namedRef, error) {
-	refs := aliases.refs(file)
 	namespace, name := strings.TrimSpace(a.Namespace), strings.TrimSpace(a.Name)
+	fileTrim := strings.TrimSpace(file)
+	if namespace != "" && name == "" && isBareFileName(fileTrim) {
+		return append(aliases.refs(""), namedRef{"namespace+file", nameRef(namespace, fileTrim)}), nil
+	}
+	refs := aliases.refs(file)
 	switch {
 	case namespace == "" && name == "":
 		return refs, nil
@@ -83,12 +118,8 @@ func (a NameAlias) refs(file string, aliases FileAliases) ([]namedRef, error) {
 // nameRef writes namespace and name as the "namespace/name" reference that
 // file takes, so the alias goes through exactly the same lookup.
 func nameRef(namespace, name string) string {
-	namespace = strings.TrimSpace(namespace)
-	if u, err := url.Parse(namespace); err == nil && u.Scheme != "" && u.Host != "" {
-		namespace, _, _ = strings.Cut(strings.TrimPrefix(u.Path, "/"), "/")
-	}
 	// Resolve unescapes the reference; escape % so the name survives as is.
-	return strings.Trim(namespace, "/") + "/" + strings.ReplaceAll(name, "%", "%25")
+	return normalizeNamespace(namespace) + "/" + strings.ReplaceAll(name, "%", "%25")
 }
 
 // pickRef returns the one file reference among refs ("" if none). Several
@@ -151,23 +182,39 @@ func (s *server) resolve(ctx context.Context, file string, aliases FileAliases, 
 }
 
 // logRef picks the optional file filter of a log tool, where namespace
-// alone filters by namespace and with name addresses a file.
+// alone filters by namespace and with name (or a bare file name) addresses a file.
 func (s *server) logRef(ctx context.Context, file string, aliases FileAliases, namespace, name string) (string, error) {
-	refs := aliases.refs(file)
-	if strings.TrimSpace(name) != "" {
-		byName, err := NameAlias{Namespace: namespace, Name: name}.refs("", FileAliases{})
-		if err != nil {
-			return "", err
+	ns := strings.TrimSpace(namespace)
+	fileTrim := strings.TrimSpace(file)
+	var refs []namedRef
+	if ns != "" && strings.TrimSpace(name) == "" && isBareFileName(fileTrim) {
+		refs = append(aliases.refs(""), namedRef{"namespace+file", nameRef(ns, fileTrim)})
+	} else {
+		refs = aliases.refs(file)
+		if strings.TrimSpace(name) != "" {
+			byName, err := NameAlias{Namespace: namespace, Name: name}.refs("", FileAliases{})
+			if err != nil {
+				return "", err
+			}
+			refs = append(refs, byName...)
 		}
-		refs = append(refs, byName...)
 	}
-	return s.pickRef(ctx, refs)
+	ref, err := s.pickRef(ctx, refs)
+	if err != nil || ref == "" {
+		return ref, err
+	}
+	if ns != "" && strings.TrimSpace(name) == "" && !isBareFileName(fileTrim) {
+		if f, err := s.files.Resolve(ctx, ref); err == nil && f.Namespace != normalizeNamespace(ns) {
+			return "", fmt.Errorf("%w: namespace and file name different files; give one", files.ErrInvalid)
+		}
+	}
+	return ref, nil
 }
 
 // logNamespace is a log tool's namespace filter: none when namespace and
-// name address one file, which the file filter already covers.
-func logNamespace(namespace, name string) string {
-	if strings.TrimSpace(name) != "" {
+// name (or bare file) address one file, which the file filter already covers.
+func logNamespace(namespace, name, file string) string {
+	if strings.TrimSpace(name) != "" || isBareFileName(file) {
 		return ""
 	}
 	return strings.TrimSpace(namespace)
@@ -912,7 +959,7 @@ func (s *server) requestLog(ctx context.Context, in RequestLogInput) (requestLog
 	if err != nil {
 		return requestLogOutput{}, err
 	}
-	rq := files.RequestQuery{FileID: id, Namespace: logNamespace(in.Namespace, in.Name),
+	rq := files.RequestQuery{FileID: id, Namespace: logNamespace(in.Namespace, in.Name, in.File),
 		Search: in.Search, Since: since, Before: in.Before, Limit: in.Limit}
 	if p := principal(ctx); !p.IsAdmin() {
 		rq.OwnerUserID = p.UserID
@@ -937,7 +984,7 @@ func (s *server) listening(ctx context.Context, in ListeningInput) (listeningOut
 	if err != nil {
 		return listeningOutput{}, err
 	}
-	lq := files.ListeningQuery{FileID: id, Namespace: logNamespace(in.Namespace, in.Name),
+	lq := files.ListeningQuery{FileID: id, Namespace: logNamespace(in.Namespace, in.Name, in.File),
 		Since: since, Buckets: in.Buckets}
 	if p := principal(ctx); !p.IsAdmin() {
 		lq.OwnerUserID = p.UserID

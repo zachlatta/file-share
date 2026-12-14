@@ -749,6 +749,52 @@ func TestFileAliases(t *testing.T) {
 	}
 }
 
+func TestNamespaceWithBareFileName(t *testing.T) {
+	s, svc := connectWithService(t)
+	var f1, f1Sibling, f2 files.File
+	ok(t, call(t, s, "upload_file", map[string]any{"name": "report.md", "content_text": "v1"}), &f1)
+	ok(t, call(t, s, "upload_file", map[string]any{"namespace": f1.Namespace, "name": "other.md", "content_text": "sib"}), &f1Sibling)
+	ok(t, call(t, s, "upload_file", map[string]any{"name": "elsewhere.md", "content_text": "other ns"}), &f2)
+
+	_ = svc.RecordRequest(t.Context(), files.FileRequest{FileID: f1.ID, Namespace: f1.Namespace, Name: f1.Name, Method: "GET", Status: 200, Size: 2, BytesSent: 2})
+	_ = svc.RecordRequest(t.Context(), files.FileRequest{FileID: f1Sibling.ID, Namespace: f1Sibling.Namespace, Name: f1Sibling.Name, Method: "GET", Status: 200, Size: 3, BytesSent: 3})
+
+	// get_file with namespace + bare file name.
+	var got fileDetail
+	ok(t, call(t, s, "get_file", map[string]any{"namespace": f1.Namespace, "file": "report.md"}), &got)
+	if got.ID != f1.ID {
+		t.Fatalf("get_file(namespace+bare file) = %s, want %s", got.ID, f1.ID)
+	}
+
+	// get_request_log with namespace + bare file name filters to that single file.
+	var reqs requestLogOutput
+	ok(t, call(t, s, "get_request_log", map[string]any{"namespace": f1.Namespace, "file": "report.md"}), &reqs)
+	if len(reqs.Requests) != 1 || reqs.Requests[0].FileID != f1.ID {
+		t.Fatalf("get_request_log(namespace+bare file) = %+v, want 1 request for %s", reqs.Requests, f1.ID)
+	}
+
+	// replace_file with namespace + bare file name.
+	var replaced files.File
+	ok(t, call(t, s, "replace_file", map[string]any{"namespace": f1.Namespace, "file": "report.md", "content_text": "v2"}), &replaced)
+	if replaced.ID != f1.ID || replaced.Version != 2 {
+		t.Fatalf("replace_file(namespace+bare file) = %+v, want v2 of %s", replaced, f1.ID)
+	}
+
+	// Conflicting pair (namespace + a different namespace's URL) still errors.
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"get_file", map[string]any{"namespace": f1.Namespace, "file": f2.URL}},
+		{"get_request_log", map[string]any{"namespace": f1.Namespace, "file": f2.URL}},
+		{"replace_file", map[string]any{"namespace": f1.Namespace, "file": f2.URL, "content_text": "nope"}},
+	} {
+		if res := call(t, s, tc.tool, tc.args); !res.IsError {
+			t.Fatalf("%s with conflicting namespace+file URL should error, got %s", tc.tool, text(res))
+		}
+	}
+}
+
 // namespace+name goes through exactly the lookup file uses: whatever file
 // cannot reach (a deleted file by name, a name that does not exist), the
 // alias cannot reach either, with the same answer.
