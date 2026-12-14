@@ -428,12 +428,15 @@ func (s *Service) stageBlob(ctx context.Context, name, contentType string, body 
 	if s.maxBytes > 0 && size > s.maxBytes {
 		return Version{}, "", ErrTooLarge
 	}
+	contentType, err := CleanContentType(contentType)
+	if err != nil {
+		return Version{}, "", err
+	}
 	buffered := bufio.NewReaderSize(body, 512)
 	head, err := buffered.Peek(512)
 	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, bufio.ErrBufferFull) {
 		return Version{}, "", err
 	}
-	contentType = strings.TrimSpace(contentType)
 	if contentType == "" || contentType == "application/octet-stream" {
 		contentType = DetectContentType(name, head)
 	}

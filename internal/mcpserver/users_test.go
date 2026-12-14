@@ -222,3 +222,54 @@ func TestMCPUserManagementAndScoping(t *testing.T) {
 		t.Fatalf("delete_user with confirm: status=%d rpc=%+v", status, rpc)
 	}
 }
+
+func TestMCPUploadInvalidContentTypeAndSourceURL(t *testing.T) {
+	ts, svc, authSvc := setupHTTPMCP(t, false)
+	ctx := context.Background()
+
+	user, err := svc.CreateUser(ctx, files.CreateUserInput{Email: "user@example.com", Role: files.RoleUser})
+	if err != nil {
+		t.Fatal(err)
+	}
+	userTok, err := authSvc.SignUserSecret(user.ID, string(user.Role), user.TokenVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Explicit invalid content_type via upload_file must be rejected.
+	for _, badType := range []string{"image/png,text/html", "text/html,"} {
+		status, rpc := callHTTPMCP(t, ts.URL, "cli:"+userTok, "upload_file", map[string]any{
+			"name":         "evil.html",
+			"content_text": "<html><body>xss</body></html>",
+			"content_type": badType,
+		})
+		if status != http.StatusOK || !rpc.Result.IsError {
+			t.Fatalf("upload_file with content_type %q should fail: status=%d rpc=%+v", badType, status, rpc)
+		}
+	}
+
+	// source_url whose remote server returns an invalid Content-Type falls back to DetectContentType.
+	for i, badType := range []string{"image/png,text/html", "text/html,"} {
+		ct := badType
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", ct)
+			_, _ = w.Write([]byte("<html><body>from origin</body></html>"))
+		}))
+		defer origin.Close()
+
+		status, rpc := callHTTPMCP(t, ts.URL, "cli:"+userTok, "upload_file", map[string]any{
+			"name":       "from-origin-" + string(rune('a'+i)),
+			"source_url": origin.URL + "/page",
+		})
+		if status != http.StatusOK || rpc.Result.IsError {
+			t.Fatalf("upload_file via source_url (%q) failed: status=%d rpc=%+v", ct, status, rpc)
+		}
+		var f files.File
+		if err := json.Unmarshal([]byte(rpc.Result.Content[0].Text), &f); err != nil {
+			t.Fatal(err)
+		}
+		if f.ContentType == ct || !strings.HasPrefix(f.ContentType, "text/html") {
+			t.Fatalf("source_url (%q) stored content_type = %q, want canonical text/html*", ct, f.ContentType)
+		}
+	}
+}

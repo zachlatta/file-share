@@ -334,6 +334,23 @@ func DetectContentType(name string, head []byte) string {
 	return http.DetectContentType(head)
 }
 
+// CleanContentType validates an optional MIME type and returns it in
+// canonical form (lower-case type, formatted parameters), or "" if unset.
+func CleanContentType(value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", nil
+	}
+	mediaType, params, err := mime.ParseMediaType(value)
+	if err == nil && !strings.Contains(mediaType, "/") {
+		err = errors.New("type/subtype is required")
+	}
+	if err != nil {
+		return "", fmt.Errorf("%w: content_type %q is not a MIME type: %v", ErrInvalid, value, err)
+	}
+	return mime.FormatMediaType(mediaType, params), nil
+}
+
 func notFound(err error) error {
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound

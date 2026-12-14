@@ -289,8 +289,8 @@ const multiUserSandboxCSP = "sandbox allow-scripts allow-forms allow-popups"
 
 func isActiveContentType(contentType string) bool {
 	mediaType, _, err := mime.ParseMediaType(contentType)
-	if err != nil {
-		mediaType = strings.ToLower(strings.TrimSpace(strings.Split(contentType, ";")[0]))
+	if err != nil || !strings.Contains(mediaType, "/") {
+		return true
 	}
 	switch mediaType {
 	case "text/html", "application/xhtml+xml", "image/svg+xml", "text/xml", "application/xml":

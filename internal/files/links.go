@@ -7,9 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"mime"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -69,7 +67,7 @@ func (s *Service) CreateUploadLink(ctx context.Context, in UploadLinkInput) (Upl
 		return UploadLink{}, fmt.Errorf("%w: upload link needs an expiry", ErrInvalid)
 	}
 	link := UploadLink{ID: uuid.NewString(), ExpiresAt: in.ExpiresAt.UTC().Truncate(time.Microsecond)}
-	contentType, err := cleanContentType(in.ContentType)
+	contentType, err := CleanContentType(in.ContentType)
 	if err != nil {
 		return UploadLink{}, err
 	}
@@ -273,23 +271,6 @@ func (s *Service) UploadWithLink(ctx context.Context, id string, in LinkUpload) 
 		return File{}, err
 	}
 	return f, nil
-}
-
-// cleanContentType validates an optional MIME type and returns it in
-// canonical form (lower-case type, formatted parameters), or "" if unset.
-func cleanContentType(value string) (string, error) {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return "", nil
-	}
-	mediaType, params, err := mime.ParseMediaType(value)
-	if err == nil && !strings.Contains(mediaType, "/") {
-		err = errors.New("type/subtype is required")
-	}
-	if err != nil {
-		return "", fmt.Errorf("%w: content_type %q is not a MIME type: %v", ErrInvalid, value, err)
-	}
-	return mime.FormatMediaType(mediaType, params), nil
 }
 
 // LinkPartKey returns the parts folder name for an upload link.

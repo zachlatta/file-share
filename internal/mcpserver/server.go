@@ -520,7 +520,9 @@ func (s *server) content(ctx context.Context, in ContentInput) (body io.Reader, 
 		}
 		contentType = in.ContentType
 		if contentType == "" {
-			contentType = res.ContentType
+			if cleaned, err := files.CleanContentType(res.ContentType); err == nil {
+				contentType = cleaned
+			}
 		}
 		return res.Body, res.ContentLength, contentType, res.Filename, func() { _ = res.Body.Close() }, nil
 	}

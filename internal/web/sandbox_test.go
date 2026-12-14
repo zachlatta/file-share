@@ -200,3 +200,87 @@ func TestMultiUserActiveContentSandbox(t *testing.T) {
 		t.Fatalf("rendered markdown lost its strict CSP: %q", csp)
 	}
 }
+
+func TestShouldSandboxFailClosedOnInvalidContentType(t *testing.T) {
+	_, svc, authSvc := newMultiUserHandler(t, false, "admin-token-0123456789abcdefghij")
+	h := New(Config{Files: svc, Auth: authSvc, Version: "test"})
+	ctx := context.Background()
+
+	user, err := svc.CreateUser(ctx, files.CreateUserInput{Email: "user@example.com", Role: files.RoleUser})
+	if err != nil {
+		t.Fatal(err)
+	}
+	super, err := svc.EnsureSuperAdmin(ctx, "super@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	userFile := files.File{OwnerUserID: user.ID}
+	superFile := files.File{OwnerUserID: super.ID}
+
+	for _, raw := range []string{
+		"image/png,text/html",
+		"text/html,",
+		"text/plain, text/html",
+		"",
+		"notamimetype",
+	} {
+		if !h.shouldSandbox(ctx, userFile, raw) {
+			t.Errorf("shouldSandbox(user, %q) = false, want true (fail closed)", raw)
+		}
+		if h.shouldSandbox(ctx, superFile, raw) {
+			t.Errorf("shouldSandbox(super_admin, %q) = true, want false", raw)
+		}
+	}
+}
+
+func TestMultiUserRawUploadInvalidContentType(t *testing.T) {
+	mux, svc, authSvc := newMultiUserHandler(t, false, "admin-token-0123456789abcdefghij")
+	ctx := context.Background()
+
+	user, err := svc.CreateUser(ctx, files.CreateUserInput{Email: "user@example.com", Role: files.RoleUser})
+	if err != nil {
+		t.Fatal(err)
+	}
+	userTok, err := authSvc.SignUserSecret(user.ID, string(user.Role), user.TokenVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, badType := range []string{"image/png,text/html", "text/html,", "text/plain, text/html"} {
+		req := httptest.NewRequest(http.MethodPost, "/api/files?name=evil.html", strings.NewReader("<html><body>xss</body></html>"))
+		req.Header.Set("Authorization", "Bearer cli:"+userTok)
+		req.Header.Set("Content-Type", badType)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("POST /api/files with Content-Type %q: status = %d, want 400 (body=%s)", badType, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Valid upload, then invalid replace via PUT /api/files/{id}/content.
+	f, err := svc.Upload(ctx, files.UploadInput{
+		Name: "ok.html", ContentType: "text/html", Body: strings.NewReader("<html>ok</html>"), Size: 15, OwnerUserID: user.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPut, "/api/files/"+f.ID+"/content", strings.NewReader("<html>evil</html>"))
+	req.Header.Set("Authorization", "Bearer cli:"+userTok)
+	req.Header.Set("Content-Type", "image/png,text/html")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("PUT /api/files/{id}/content with invalid Content-Type: status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// GET of the user's file still carries the sandbox CSP.
+	getRec := httptest.NewRecorder()
+	mux.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/"+f.Namespace+"/"+f.Name, nil))
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET status = %d", getRec.Code)
+	}
+	if got := getRec.Header().Get("Content-Security-Policy"); got != multiUserSandboxCSP {
+		t.Fatalf("GET CSP = %q, want %q", got, multiUserSandboxCSP)
+	}
+}
