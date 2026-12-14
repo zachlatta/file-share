@@ -179,7 +179,7 @@ func TestSingleUserModeRejectsUserSecrets(t *testing.T) {
 }
 
 func TestUserTokenReveal(t *testing.T) {
-	now := time.Now()
+	now := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
 	u := UserRecord{ID: "user-1", Email: "alice@example.com", Role: "user", TokenVersion: 1, Active: true}
 	svc := NewService(Config{
 		Secret:         secret,
@@ -194,9 +194,12 @@ func TestUserTokenReveal(t *testing.T) {
 		},
 	})
 
-	reveal, err := svc.SignUserTokenReveal(u.ID, u.TokenVersion, 10*time.Minute)
+	reveal, expiresAt, err := svc.SignUserTokenReveal(u.ID, u.TokenVersion, 10*time.Minute)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if want := time.Unix(now.Add(10*time.Minute).Unix(), 0).UTC(); !expiresAt.Equal(want) {
+		t.Fatalf("expiresAt = %v, want %v (from the service clock)", expiresAt, want)
 	}
 	// Reveal token must NOT work directly as a user_secret.
 	if _, ok := svc.VerifyUserSecret(context.Background(), reveal); ok {
@@ -230,7 +233,7 @@ func TestUserTokenReveal(t *testing.T) {
 	}
 
 	// Expired reveal token is refused.
-	expReveal, err := svc.SignUserTokenReveal(u.ID, u.TokenVersion, time.Minute)
+	expReveal, _, err := svc.SignUserTokenReveal(u.ID, u.TokenVersion, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,7 +243,7 @@ func TestUserTokenReveal(t *testing.T) {
 	}
 
 	// Post-rotation reveal token is refused.
-	rotReveal, err := svc.SignUserTokenReveal(u.ID, u.TokenVersion, 10*time.Minute)
+	rotReveal, _, err := svc.SignUserTokenReveal(u.ID, u.TokenVersion, 10*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}

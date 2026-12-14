@@ -504,19 +504,25 @@ var ErrTokenRevealUsed = errors.New("user token reveal link already used")
 
 // SignUserTokenReveal mints a short-lived, single-use token that can be
 // exchanged once at GET /api/user-token/{reveal} for a freshly signed
-// user_secret.
-func (s *Service) SignUserTokenReveal(userID string, tokenVersion int, ttl time.Duration) (string, error) {
+// user_secret. It also returns when the token expires, by the service clock.
+func (s *Service) SignUserTokenReveal(userID string, tokenVersion int, ttl time.Duration) (string, time.Time, error) {
 	if userID == "" || tokenVersion < 1 || ttl <= 0 {
-		return "", errors.New("invalid user token reveal parameters")
+		return "", time.Time{}, errors.New("invalid user token reveal parameters")
 	}
-	return s.sign(signedPayload{
+	now := s.now()
+	exp := now.Add(ttl).Unix()
+	token, err := s.sign(signedPayload{
 		Type:         "user_token_reveal",
 		UserID:       userID,
 		TokenVersion: tokenVersion,
 		Nonce:        nonce(),
-		Exp:          s.now().Add(ttl).Unix(),
-		Iat:          s.now().Unix(),
+		Exp:          exp,
+		Iat:          now.Unix(),
 	})
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	return token, time.Unix(exp, 0).UTC(), nil
 }
 
 // ConsumeUserTokenReveal validates a user_token_reveal token, checks that the

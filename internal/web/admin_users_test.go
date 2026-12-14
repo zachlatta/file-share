@@ -258,7 +258,7 @@ func TestUserTokenRevealEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reveal, err := authSvc.SignUserTokenReveal(u.ID, u.TokenVersion, 10*time.Minute)
+	reveal, _, err := authSvc.SignUserTokenReveal(u.ID, u.TokenVersion, 10*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,7 +292,7 @@ func TestUserTokenRevealEndpoint(t *testing.T) {
 	}
 
 	// Post-rotation reveal returns 401.
-	reveal2, err := authSvc.SignUserTokenReveal(u.ID, u.TokenVersion, 10*time.Minute)
+	reveal2, _, err := authSvc.SignUserTokenReveal(u.ID, u.TokenVersion, 10*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}

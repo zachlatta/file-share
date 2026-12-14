@@ -115,7 +115,7 @@ func (s *server) createUser(ctx context.Context, in CreateUserInput) (userTokenO
 }
 
 func (s *server) mintUserTokenReveal(u files.User) (userTokenOutput, error) {
-	reveal, err := s.auth.SignUserTokenReveal(u.ID, u.TokenVersion, userTokenRevealTTL)
+	reveal, expiresAt, err := s.auth.SignUserTokenReveal(u.ID, u.TokenVersion, userTokenRevealTTL)
 	if err != nil {
 		return userTokenOutput{}, err
 	}
@@ -123,7 +123,7 @@ func (s *server) mintUserTokenReveal(u files.User) (userTokenOutput, error) {
 	return userTokenOutput{
 		User:        u,
 		TokenURL:    tokenURL,
-		ExpiresAt:   time.Now().UTC().Add(userTokenRevealTTL).Truncate(time.Second),
+		ExpiresAt:   expiresAt,
 		SingleUse:   true,
 		SaveCommand: fmt.Sprintf("umask 077; curl -sS --fail-with-body --create-dirs -o ~/.config/file-share/token '%s'", tokenURL),
 	}, nil
